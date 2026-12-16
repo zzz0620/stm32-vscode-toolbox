@@ -108,6 +108,18 @@ TOOLCHAIN_CATALOG: list[ToolDownloadSpec] = [
         fallback_url="https://developer.arm.com/-/media/Files/downloads/gnu/14.3.rel1/binrel/arm-gnu-toolchain-14.3.rel1-mingw-w64-i686-arm-none-eabi.zip",
         description="Arm 官方 GCC 交叉编译器 + GDB（约 300MB，官网国内直连可用）",
     ),
+    ToolDownloadSpec(
+        key="hpm-sdk-env",
+        display_name="先楫 HPM sdk_env (HPM6750 等 RISC-V 全家桶)",
+        version="1.13.0 / latest",
+        url="",
+        target_subdir="hpm_sdk_env",
+        expected_exe="riscv32-unknown-elf-gcc.exe",
+        github_repo="hpmicro/sdk_env",
+        asset_keyword="sdk_env_",
+        fallback_url="https://github.com/hpmicro/sdk_env/releases/download/v1.13.0/sdk_env_v1.13.0.zip",
+        description="含 hpm_sdk + RISC-V GCC + HPM OpenOCD + Ninja（约 762MB，解压至 <根目录>\\hpm_sdk_env）",
+    ),
 ]
 
 # 开源 cmsis-svd-data 真实 STMicro 文件名映射（已核实 data/STMicro/ 目录）
@@ -513,9 +525,18 @@ def download_and_install_tool(
 
     if log_cb:
         log_cb(f"下载完成，正在解压到 {target_dir} ...")
+    tmp_extract = root / f"_extract_{spec.key}"
+    if tmp_extract.exists():
+        shutil.rmtree(tmp_extract)
+    _safe_extract_zip(archive_path, tmp_extract)
+    # 若压缩包内仅包含单一顶层文件夹（如 sdk_env_v1.13.0），自动展平至 target_dir
+    children = list(tmp_extract.iterdir())
+    src_root = children[0] if (len(children) == 1 and children[0].is_dir()) else tmp_extract
     if target_dir.exists():
         shutil.rmtree(target_dir)
-    _safe_extract_zip(archive_path, target_dir)
+    shutil.move(str(src_root), str(target_dir))
+    if tmp_extract.exists():
+        shutil.rmtree(tmp_extract, ignore_errors=True)
 
     exe_path = _locate_executable(target_dir, spec.expected_exe)
     if exe_path is None:

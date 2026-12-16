@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Optional
 
 from core.backup import read_jsonc_file
+from core.hpm_support import HpmSdkInstallation, detect_hpm_sdks
 
 try:
     import winreg
@@ -143,6 +144,7 @@ class EnvironmentReport:
     com_ports: list[HardwareDevice]
     cubemx: CubeMXInfo = field(default_factory=lambda: CubeMXInfo(found=False, note="未检测"))
     user_path_length: int = 0
+    hpm_sdks: list[HpmSdkInstallation] = field(default_factory=list)
 
 
 def _run_hidden(cmd: list[str], timeout: float = 5.0) -> tuple[int, str, str]:
@@ -487,8 +489,17 @@ def find_openocd_scripts_dir(openocd_exe: Path | str) -> Optional[Path]:
 
 
 def inspect_openocd_integrity(openocd_exe: Path | str) -> tuple[str, str]:
-    """检查 OpenOCD 是否完整（特别是是否包含 stm32h7x.cfg 与 cmsis-dap.cfg）。"""
-    scripts_dir = find_openocd_scripts_dir(openocd_exe)
+    """检查 OpenOCD 是否完整（区分先楫 HPM RISC-V 专用版与缺失 stm32h7x.cfg 的裁剪版）。"""
+    exe = Path(openocd_exe).resolve()
+    # 先识别是否为先楫 sdk_env 内置的 RISC-V OpenOCD
+    for parent in (exe.parent.parent, exe.parent.parent.parent):
+        if (parent / "hpm_sdk" / "boards" / "openocd").is_dir():
+            return (
+                "conflict",
+                "先楫 HPM RISC-V 专用 OpenOCD（无 STM32 脚本；供 HPM6750 等先楫芯片使用，STM32 请用完整版 xPack 0.12）",
+            )
+
+    scripts_dir = find_openocd_scripts_dir(exe)
     if scripts_dir is None:
         return "conflict", "缺少 scripts 目录（疑似不完整或裁剪版 OpenOCD）"
     missing = []
@@ -1007,6 +1018,7 @@ def scan_environment() -> EnvironmentReport:
     vscode = detect_vscode()
     keil = detect_keil()
     cubemx = detect_cubemx()
+    hpm_sdks = detect_hpm_sdks()
     proxy = detect_system_proxy()
     raw_user_path = get_raw_user_path()
     user_paths, machine_paths = get_env_paths()
@@ -1027,4 +1039,5 @@ def scan_environment() -> EnvironmentReport:
         com_ports=com_ports,
         cubemx=cubemx,
         user_path_length=len(raw_user_path),
+        hpm_sdks=hpm_sdks,
     )

@@ -89,6 +89,45 @@ class ElfDmaAuditResult:
 
 
 @dataclass
+class MemoryRegionUsage:
+    name: str
+    origin: int
+    length: int
+    used: int
+    pct: float
+
+
+@dataclass
+class TopSymbolItem:
+    name: str
+    kind: str  # "代码(Text)" | "常量(Rodata)" | "数据/BSS(RAM)"
+    address: int
+    size: int
+    region: str
+
+
+@dataclass
+class ElfMemoryReport:
+    elf_path: str
+    arch: str
+    text_bytes: int
+    data_bytes: int
+    bss_bytes: int
+    regions: list[MemoryRegionUsage] = field(default_factory=list)
+    top_symbols: list[TopSymbolItem] = field(default_factory=list)
+    summary: str = ""
+
+
+@dataclass
+class FirmwareOpResult:
+    ok: bool
+    action: str
+    summary: str
+    command: str
+    raw_output: str
+
+
+@dataclass
 class ProjectHealthItem:
     name: str
     status: str  # "ok" | "warning" | "missing"
@@ -126,6 +165,21 @@ def guess_mcpu(device: str) -> str:
         if prefix in upper:
             return mcpu
     return "cortex-m4"
+
+
+def detect_freertos_and_rtt(project_dir: Path | str) -> tuple[bool, bool]:
+    """只读检测工程中是否包含 FreeRTOS 或 SEGGER RTT 源码。"""
+    root = Path(project_dir)
+    if not root.is_dir():
+        return False, False
+
+    has_freertos = (
+        (root / "Middlewares" / "Third_Party" / "FreeRTOS").is_dir()
+        or any(root.glob("**/FreeRTOS.h"))
+        or any(root.glob("**/freertos.c"))
+    )
+    has_rtt = any(root.glob("**/SEGGER_RTT.c")) or any(root.glob("**/SEGGER_RTT.h"))
+    return has_freertos, has_rtt
 
 
 def inspect_project_health(project_dir: Path | str) -> list[ProjectHealthItem]:
@@ -187,17 +241,29 @@ def inspect_project_health(project_dir: Path | str) -> list[ProjectHealthItem]:
     tasks_ok = (root / ".vscode" / "tasks.json").is_file()
     launch_file = root / ".vscode" / "launch.json"
     launch_ok = launch_file.is_file()
+    has_freertos, _ = detect_freertos_and_rtt(root)
     if tasks_ok and launch_ok:
         l_txt = launch_file.read_text(encoding="utf-8", errors="ignore")
         has_lw = "liveWatch" in l_txt
-        items.append(
-            ProjectHealthItem(
-                ".vscode 调试/烧录配置",
-                "ok" if has_lw else "warning",
-                "tasks + launch 已就绪（含 liveWatch）" if has_lw else "已存在，但未开启 liveWatch",
-                "F8 一键编译烧录与 F5 调试正常" if has_lw else "建议一键更新以开启调试不停机实时变量监控 (liveWatch)",
+        has_rtos_cfg = '"rtos"' in l_txt
+        if has_freertos and not has_rtos_cfg:
+            items.append(
+                ProjectHealthItem(
+                    ".vscode 调试/烧录配置",
+                    "warning",
+                    "已存在，但检测到 FreeRTOS 未开启 rtos 线程视图",
+                    "建议勾选「FreeRTOS 线程视图」重新生成 launch.json，调试时可看全部任务栈水位",
+                )
             )
-        )
+        else:
+            items.append(
+                ProjectHealthItem(
+                    ".vscode 调试/烧录配置",
+                    "ok" if has_lw else "warning",
+                    "tasks + launch 已就绪（含 liveWatch）" if has_lw else "已存在，但未开启 liveWatch",
+                    "F8 一键编译烧录与 F5 调试正常" if has_lw else "建议一键更新以开启调试不停机实时变量监控 (liveWatch)",
+                )
+            )
     else:
         items.append(
             ProjectHealthItem(
@@ -425,6 +491,8 @@ def generate_vscode_tasks_and_launch(
     probe_type: str = "cmsis-dap",
     svd_path: str = "",
     elf_rel_path: Optional[str] = None,
+    enable_rtos: bool = False,
+    enable_rtt: bool = False,
     backup_mgr: Optional[BackupManager] = None,
 ) -> tuple[Path, Path]:
     """生成 .vscode/tasks.json 与 .vscode/launch.json（开启 liveWatch + SVD + 下载器优先排序）。"""
@@ -506,6 +574,14 @@ def generate_vscode_tasks_and_launch(
         }
         if svd_path:
             entry["svdFile"] = svd_path.replace("\\", "/")
+        if enable_rtos:
+            entry["rtos"] = "FreeRTOS"
+        if enable_rtt:
+            entry["rttConfig"] = {
+                "enabled": True,
+                "address": "auto",
+                "decoders": [{"label": "RTT Ch0", "port": 0, "type": "console"}],
+            }
         return entry
 
     dap_cfg = _make_launch_entry("DAP-Link", "interface/cmsis-dap.cfg")
@@ -694,6 +770,284 @@ def analyze_elf_dma_risks(elf_path: Path | str, nm_path: str) -> ElfDmaAuditResu
         summary=summary,
         advice=advice,
     )
+
+
+def _parse_size_token(token: str) -> int:
+    t = token.strip().upper()
+    mult = 1
+    if t.endswith("K"):
+        mult = 1024
+        t = t[:-1]
+    elif t.endswith("M"):
+        mult = 1024 * 1024
+        t = t[:-1]
+    return int(t, 0) * mult
+
+
+def parse_ld_memory_regions(ld_path: Path | str) -> list[tuple[str, int, int]]:
+    """解析链接脚本 MEMORY { ... } 块，返回 [(区段名, origin, length_bytes)]。"""
+    p = Path(ld_path)
+    if not p.is_file():
+        return []
+    text = p.read_text(encoding="utf-8", errors="ignore")
+    m_block = re.search(r"\bMEMORY\s*\{([\s\S]*?)\}", text)
+    if not m_block:
+        return []
+
+    regions: list[tuple[str, int, int]] = []
+    line_re = re.compile(
+        r"^\s*([A-Za-z0-9_]+)\s*(?:\([^)]*\))?\s*:\s*ORIGIN\s*=\s*([^,\s]+)\s*,\s*LENGTH\s*=\s*([^\s;/]+)",
+        re.IGNORECASE | re.MULTILINE,
+    )
+    for match in line_re.finditer(m_block.group(1)):
+        name = match.group(1).strip()
+        try:
+            origin = _parse_size_token(match.group(2))
+            length = _parse_size_token(match.group(3))
+            if length > 0:
+                regions.append((name, origin, length))
+        except ValueError:
+            continue
+    return regions
+
+
+def analyze_elf_memory_usage(
+    elf_path: Path | str,
+    nm_path: str,
+    size_path: str = "",
+    ld_path: str = "",
+    top_n: int = 25,
+) -> ElfMemoryReport:
+    """兼容 ARM & RISC-V 的 ELF Flash/RAM 占用率与 Top 25 最大符号排行分析。"""
+    elf = Path(elf_path)
+    if not elf.is_file():
+        raise FileNotFoundError(f"未找到 ELF 文件：{elf}")
+    if not nm_path or not Path(nm_path).is_file():
+        raise FileNotFoundError(f"未找到 nm 工具：{nm_path}")
+
+    nm_exe = Path(nm_path)
+    arch = "RISC-V" if "riscv" in nm_exe.name.lower() else "ARM"
+
+    if not size_path:
+        guessed_size = nm_exe.with_name(nm_exe.name.replace("-nm", "-size"))
+        if guessed_size.is_file():
+            size_path = str(guessed_size)
+
+    # 1. 调用 size 读取精确 .text / .data / .bss
+    text_b = data_b = bss_b = 0
+    if size_path and Path(size_path).is_file():
+        p_sz = subprocess.run(
+            [size_path, str(elf)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10.0,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        if p_sz.returncode == 0:
+            lines = [ln.strip() for ln in p_sz.stdout.splitlines() if ln.strip()]
+            if len(lines) >= 2:
+                cols = lines[1].split()
+                if len(cols) >= 3 and cols[0].isdigit():
+                    text_b, data_b, bss_b = int(cols[0]), int(cols[1]), int(cols[2])
+
+    # 2. 尝试自动定位同工程 .ld 解析各存储区总容量
+    raw_regions: list[tuple[str, int, int]] = []
+    if ld_path and Path(ld_path).is_file():
+        raw_regions = parse_ld_memory_regions(ld_path)
+    else:
+        for parent in (elf.parent, elf.parent.parent, elf.parent.parent.parent):
+            lds = list(parent.glob("*.ld"))
+            if lds:
+                raw_regions = parse_ld_memory_regions(lds[0])
+                if raw_regions:
+                    break
+
+    # 3. 调用 nm -S --size-sort -r 统计各区段符号体积与 Top N
+    p_nm = subprocess.run(
+        [str(nm_exe), "-S", "--size-sort", "-r", str(elf)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15.0,
+        creationflags=CREATE_NO_WINDOW,
+    )
+    if p_nm.returncode != 0:
+        raise RuntimeError(f"nm 解析失败：{p_nm.stderr.strip()}")
+
+    region_used: dict[str, int] = {r[0]: 0 for r in raw_regions}
+    top_symbols: list[TopSymbolItem] = []
+
+    def _find_region(addr: int) -> str:
+        for rname, rorg, rlen in raw_regions:
+            if rorg <= addr < rorg + rlen:
+                return rname
+        if arch == "ARM":
+            if 0x08000000 <= addr < 0x09000000:
+                return "FLASH"
+            return _classify_h7_region(addr)
+        return "MEM"
+
+    kind_map = {
+        "t": "代码(Text)",
+        "w": "代码(Weak)",
+        "r": "常量(Rodata)",
+        "d": "数据(Data)",
+        "b": "未初始化(BSS)",
+        "g": "小数据(RAM)",
+        "s": "小BSS(RAM)",
+        "c": "全局(Common)",
+    }
+
+    for line in p_nm.stdout.splitlines():
+        parts = line.strip().split()
+        if len(parts) < 4:
+            continue
+        try:
+            addr = int(parts[0], 16)
+            sz = int(parts[1], 16)
+        except ValueError:
+            continue
+        if sz <= 0:
+            continue
+        stype = parts[2].lower()
+        sname = parts[3]
+        reg = _find_region(addr)
+        if reg in region_used:
+            region_used[reg] += sz
+
+        if len(top_symbols) < top_n:
+            top_symbols.append(
+                TopSymbolItem(
+                    name=sname,
+                    kind=kind_map.get(stype, stype.upper()),
+                    address=addr,
+                    size=sz,
+                    region=reg,
+                )
+            )
+
+    region_usages: list[MemoryRegionUsage] = []
+    for rname, rorg, rlen in raw_regions:
+        used = region_used.get(rname, 0)
+        # 若 FLASH 区有精确 text+data，取较大值避免漏算启动向量/对齐填充
+        if rname.upper() in ("FLASH", "XPI0") and (text_b + data_b) > used:
+            used = text_b + data_b
+        pct = min(100.0, round(used * 100.0 / rlen, 2)) if rlen > 0 else 0.0
+        region_usages.append(MemoryRegionUsage(name=rname, origin=rorg, length=rlen, used=used, pct=pct))
+
+    flash_kb = (text_b + data_b) / 1024.0
+    ram_kb = (data_b + bss_b) / 1024.0
+    summary = (
+        f"[{arch}] Flash(text+data) = {flash_kb:.2f} KB ({text_b + data_b} B) | "
+        f"RAM(data+bss) = {ram_kb:.2f} KB ({data_b + bss_b} B) | "
+        f"已识别 {len(region_usages)} 个存储区，Top {len(top_symbols)} 大符号如下："
+    )
+    return ElfMemoryReport(
+        elf_path=str(elf),
+        arch=arch,
+        text_bytes=text_b,
+        data_bytes=data_b,
+        bss_bytes=bss_b,
+        regions=region_usages,
+        top_symbols=top_symbols,
+        summary=summary,
+    )
+
+
+def run_openocd_firmware_op(
+    openocd_path: str,
+    action: str,
+    interface_cfg: str,
+    target_cfg: str,
+    firmware_path: str = "",
+    bin_addr: str = "0x08000000",
+    scripts_dir: str = "",
+    board_cfg: str = "",
+    timeout: float = 35.0,
+) -> FirmwareOpResult:
+    """执行独立固件烧录与芯片急救（flash / connect_under_reset / mass_erase / chip_info）。"""
+    exe = Path(openocd_path)
+    if not exe.is_file():
+        return FirmwareOpResult(False, action, f"OpenOCD 路径无效：{openocd_path}", "", "")
+
+    cmd: list[str] = [str(exe)]
+    if scripts_dir and Path(scripts_dir).is_dir():
+        cmd.extend(["-s", scripts_dir])
+    cmd.extend(["-f", interface_cfg, "-f", target_cfg])
+    if board_cfg:
+        cmd.extend(["-f", board_cfg])
+
+    is_stm32 = "stm32" in target_cfg.lower()
+
+    if action == "flash":
+        fw = Path(firmware_path)
+        if not fw.is_file():
+            return FirmwareOpResult(False, action, f"未找到固件文件：{firmware_path}", "", "")
+        fw_posix = str(fw.resolve()).replace("\\", "/")
+        if fw.suffix.lower() == ".bin":
+            prog_cmd = f'program "{fw_posix}" {bin_addr.strip() or "0x08000000"} verify reset exit'
+        else:
+            prog_cmd = f'program "{fw_posix}" verify reset exit'
+        cmd.extend(["-c", prog_cmd])
+    elif action == "connect_under_reset":
+        if is_stm32:
+            cmd.extend(["-c", "reset_config srst_only srst_nogate connect_assert_srst; init; targets; shutdown"])
+        else:
+            cmd.extend(["-c", "init; reset halt; targets; shutdown"])
+    elif action == "mass_erase":
+        if is_stm32:
+            cmd.extend(
+                [
+                    "-c",
+                    "reset_config srst_only srst_nogate connect_assert_srst; init; reset halt; flash erase_sector 0 0 last; reset run; shutdown",
+                ]
+            )
+        else:
+            cmd.extend(["-c", "init; reset halt; flash erase_sector 0 0 last; shutdown"])
+    elif action == "chip_info":
+        cmd.extend(["-c", "init; targets; flash banks; flash info 0; shutdown"])
+    else:
+        return FirmwareOpResult(False, action, f"未知操作类型：{action}", "", "")
+
+    cmd_str = " ".join(f'"{c}"' if " " in c else c for c in cmd)
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        raw = "\n".join(x for x in (proc.stdout.strip(), proc.stderr.strip()) if x).strip()
+        ok = proc.returncode == 0
+    except subprocess.TimeoutExpired:
+        return FirmwareOpResult(False, action, f"执行超时（>{timeout}s），请检查硬件连接与供电。", cmd_str, "")
+    except OSError as exc:
+        return FirmwareOpResult(False, action, f"启动 OpenOCD 失败：{exc}", cmd_str, "")
+
+    action_titles = {
+        "flash": "固件烧录并校验复位",
+        "connect_under_reset": "复位状态连接探测 (Connect Under Reset)",
+        "mass_erase": "全片擦除救砖 (Mass Erase)",
+        "chip_info": "读取芯片 Flash 与内核信息",
+    }
+    title = action_titles.get(action, action)
+    if ok:
+        summary = f"{title}成功。"
+    else:
+        low = raw.lower()
+        if "unable to find" in low or "open failed" in low:
+            summary = f"{title}失败：未检测到下载器或驱动异常。"
+        elif "error connecting dp" in low or "init mode failed" in low:
+            summary = f"{title}失败：已连上下载器但无法连接目标芯片（请检查供电/SWD线或按住 RESET 键重试）。"
+        else:
+            summary = f"{title}失败（退出码 {proc.returncode}），请查看下方日志。"
+    return FirmwareOpResult(ok=ok, action=action, summary=summary, command=cmd_str, raw_output=raw)
 
 
 def _norm_rel_from_uvprojx(uvprojx_dir: Path, project_root: Path, raw_rel: str) -> str:

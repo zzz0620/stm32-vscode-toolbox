@@ -37,8 +37,11 @@ from core.extensions import (
     compute_extensions_summary,
     find_orphan_extension_dirs,
 )
+from core.hpm_support import detect_hpm_sdks, generate_hpm_vscode_project_config
 from core.project_migrator import (
     analyze_elf_dma_risks,
+    analyze_elf_memory_usage,
+    detect_freertos_and_rtt,
     detect_project_name_and_chip,
     find_svd_for_chip,
     generate_clangd_for_cmake,
@@ -50,6 +53,7 @@ from core.project_migrator import (
     migrate_keil_to_cmake_mode_b,
     parse_uvprojx,
     patch_h7_linker_script,
+    run_openocd_firmware_op,
     scan_user_sources,
 )
 from core.vscode_config import (
@@ -413,18 +417,67 @@ class TestRealSamplesIsolated(unittest.TestCase):
                 target_cfg="target/stm32h7x.cfg",
                 probe_type="cmsis-dap",
                 svd_path=svd,
+                enable_rtos=True,
+                enable_rtt=True,
                 backup_mgr=mgr,
             )
             launch_obj = json.loads(l_path.read_text(encoding="utf-8"))
-            self.assertTrue(launch_obj["configurations"][0]["liveWatch"]["enabled"])
+            cfg0 = launch_obj["configurations"][0]
+            self.assertTrue(cfg0["liveWatch"]["enabled"])
+            self.assertEqual(cfg0["rtos"], "FreeRTOS")
+            self.assertTrue(cfg0["rttConfig"]["enabled"])
             self.assertTrue(t_path.is_file())
 
-        # 3. 只读解析真实 ELF 符号表
+        # 3. 只读解析真实 ELF 符号表 + Flash/RAM 占用与 Top 25 排行
         nm_exe = Path(r"C:\ArmGNU\14.3.Rel1\bin\arm-none-eabi-nm.exe")
         if SAMPLE_H7_ELF.is_file() and nm_exe.is_file():
             audit = analyze_elf_dma_risks(SAMPLE_H7_ELF, str(nm_exe))
             self.assertGreater(audit.total_symbols, 10)
             self.assertIn("D-Cache", audit.advice)
+
+            mem = analyze_elf_memory_usage(SAMPLE_H7_ELF, str(nm_exe), ld_path=str(SAMPLE_H7_LD))
+            self.assertEqual(mem.arch, "ARM")
+            self.assertGreater(mem.text_bytes, 0)
+            self.assertGreaterEqual(len(mem.regions), 4)
+            self.assertGreater(len(mem.top_symbols), 5)
+
+        # 4. 只读检测 FreeRTOS（project_003 含 FreeRTOS）与烧录参数校验
+        if SAMPLE_KEIL_DIR.is_dir():
+            has_rtos, _ = detect_freertos_and_rtt(SAMPLE_KEIL_DIR)
+            self.assertTrue(has_rtos)
+        bad_op = run_openocd_firmware_op(r"Z:\nonexistent\openocd.exe", "chip_info", "interface/cmsis-dap.cfg", "target/stm32h7x.cfg")
+        self.assertFalse(bad_op.ok)
+
+    def test_hpm_sdk_detection_and_vscode_config_generation(self) -> None:
+        sdks = detect_hpm_sdks()
+        if not sdks:
+            self.skipTest("本机未检测到先楫 HPM sdk_env")
+        top = sdks[0]
+        self.assertTrue(Path(top.hpm_sdk_base).is_dir())
+        self.assertTrue(Path(top.gcc_exe).is_file())
+        self.assertTrue(Path(top.openocd_exe).is_file())
+        if Path(r"E:\Tools\hpm_sdk_env\hpm_sdk").is_dir():
+            self.assertIn("hpm_sdk_env", top.root_dir.lower())
+            self.assertTrue(top.version.startswith("1.13"))
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            proj = tmp / "hpm_demo"
+            proj.mkdir()
+            mgr = BackupManager(tmp / "backups")
+            files = generate_hpm_vscode_project_config(
+                project_dir=proj,
+                sdk=top,
+                chip_key="HPM6750 (单核 / EVK2)",
+                probe_label="CMSIS-DAP / DAPLink",
+                backup_mgr=mgr,
+            )
+            ws = json.loads(Path(files["settings"]).read_text(encoding="utf-8"))
+            self.assertEqual(ws["cmake.configureSettings"]["BOARD"], "hpm6750evk2")
+            self.assertIn("riscv32-unknown-elf-gcc", " ".join(ws["clangd.arguments"]))
+            self.assertIn("--target=riscv32-unknown-elf", Path(files["clangd"]).read_text(encoding="utf-8"))
+            launch_obj = json.loads(Path(files["launch"]).read_text(encoding="utf-8"))
+            self.assertEqual(launch_obj["configurations"][0]["type"], "gdbtarget")
 
 
 if __name__ == "__main__":

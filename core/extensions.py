@@ -35,6 +35,7 @@ EXTENSION_RULES: dict[str, tuple[str, str]] = {
     "dan-c-underwood.arm": ("recommended", "ARM 汇编语法支持（推荐保留）"),
     "ms-vscode.hexeditor": ("recommended", "二进制/Hex 查看器（推荐保留）"),
     "pkief.material-icon-theme": ("recommended", "目录图标主题（推荐保留）"),
+    "eclipse-cdt.gdb-debug": ("recommended", "先楫 HPM RISC-V GDB 调试适配器（替代 SES 推荐）"),
     # 与 clangd 强冲突
     "ms-vscode.cpptools": ("conflict", "与 clangd 冲突：会抢占 IntelliSense 与跳转，建议卸载"),
     "ms-vscode.cpptools-extension-pack": ("conflict", "与 clangd 冲突：会重新拉起 ms-vscode.cpptools，建议卸载"),

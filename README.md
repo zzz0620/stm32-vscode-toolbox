@@ -1,6 +1,6 @@
-# STM32 VS Code Toolbox (V1.2)
+# STM32 & HPM6750 VS Code Toolbox (V1.3)
 
-面向 STM32 开发者与机器人战队的桌面配置与迁移工具（Python 3.13 + PySide6），用于在 5 分钟内完成「VS Code + CMake + Arm GNU GCC + Ninja + clangd + OpenOCD + Cortex-Debug」开发环境部署及旧 Keil 工程迁移。
+面向 STM32 与先楫 HPM6750 等 RISC-V 开发者/机器人战队的桌面配置与迁移工具（Python 3.13 + PySide6），用于在 5 分钟内完成「VS Code + CMake + GCC + Ninja + clangd + OpenOCD + 调试器」开发环境部署、旧 Keil 迁移以及 HPM6750 替代 SEGGER Embedded Studio 配置。
 
 ## 核心功能（6 栏导航）
 
@@ -24,9 +24,11 @@
    - 每项配置均标明**“改了什么 → 带来什么体感提升”**及当前实时状态（`[已生效]` / `[未配置]` / `[待更新]`），右侧提供**「应用前变更预览」**并显式标明原无关字段（如 `claudeCode.*`）安全保留。
    - 一键绑定 Keil 肌肉记忆快捷键到 `keybindings.json`：`F7` 编译、`F8` 编译并烧录（实时展示当前绑定状态，不覆盖冲突绑定）；支持导出 / 导入 `.json` 战队标准预设。
 
-5. **工程配置与 Keil 迁移**
-   - **CubeMX CMake 一键配置**：内置 **工程 6 项健康状态体检**（`CMakeLists.txt` / `CMakePresets.json` / `compile_commands.json` / `.clangd` / `.vscode` / `H7 .ram_d2`）；扫描 `User/` 等自建目录写入 `CMakeLists.txt`，生成 `.clangd`（含 `Drivers/.*` 假报错屏蔽）与 `.vscode/tasks.json` / `launch.json`（开启 `liveWatch` + 自动匹配 `.svd` 与下载器）。
-   - **STM32H7 专属体检与修补**：附 H7 DTCMRAM/DMA 避坑说明，检查并一键补入 `STM32H7xx_FLASH.ld` 的 `.ram_d2 >RAM_D2` 段；调用 `arm-none-eabi-nm` 审计 `.elf` 符号表并给出 D-Cache 维护提示。
+5. **工程配置、内存审计、烧录急救与多平台迁移 (STM32 / HPM6750)**
+   - **CubeMX CMake 一键配置**：内置 **工程 6 项健康状态体检**；自动识别 **FreeRTOS** 与 **SEGGER RTT** 并支持一键在 `launch.json` 开启 `"rtos": "FreeRTOS"` 线程/栈水位视图与 `rttConfig` 高速日志；自动扫描 `User/` 写入 `CMakeLists.txt`、生成 `.clangd`（含 `Drivers/.*` 假报错屏蔽）与 `.vscode/tasks.json` / `launch.json`（含 `liveWatch` + SVD）。
+   - **Flash/RAM 占用与 H7 审计（兼容 ARM & RISC-V `.elf`）**：展示 `FLASH / DTCMRAM / AXI_SRAM / RAM_D2 / RAM_D3` 各区占用率进度条 + **Top 25 最大函数/全局变量排行**；附 H7 `.ram_d2` 一键补入与 DTCMRAM DMA 风险审计。
+   - **独立固件一键烧录与芯片急救**：支持 STM32 与 HPM 双平台直接烧录 `.elf` / `.hex` / `.bin`，提供 **Connect Under Reset（复位连接探测）**、**全片擦除救砖（Mass Erase）** 与 **读取芯片 Flash/ID 信息**。
+   - **先楫 HPM6750 等 RISC-V VS Code 配置（替代 SES）**：自动探测并自由切换多套 `sdk_env`（支持在页 3 直接下载官方 `hpmicro/sdk_env` 至 `E:\Tools\hpm_sdk_env`），一键为 HPM 工程生成独立隔离的 `.vscode/settings.json` / `.clangd` / `tasks.json` / `launch.json`（CDT GDB + 先楫 OpenOCD），不污染 STM32 全局配置。
    - **旧 Keil `.uvprojx` 解析与迁移**：清晰对比模式 A（零侵入 `.clangd`）与模式 B（迁入 CubeMX CMake，不硬转 `.sct` 与启动汇编）。
 
 6. **备份回滚与实时日志**
@@ -48,7 +50,8 @@
 │   ├── extensions.py        # VS Code 插件分类/孤儿检测/装卸
 │   ├── downloader.py        # 代理下载工具链 + User PATH + SVD + Keil Pack离线安装
 │   ├── vscode_config.py     # 体感配置 + F7/F8快捷键 + 战队预设导入导出
-│   └── project_migrator.py  # CMake注入 + .clangd + tasks/launch + H7体检 + .uvprojx迁移
+│   ├── project_migrator.py  # CMake注入 + FreeRTOS/RTT + ELF内存Top25 + 烧录急救 + .uvprojx迁移
+│   └── hpm_support.py       # 先楫 HPM6750 等 RISC-V sdk_env 探测与 VS Code 替代 SES 配置
 ├── ui/
 │   └── main_window.py       # PySide6 极简工程风主界面
 ├── tests/

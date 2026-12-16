@@ -74,10 +74,22 @@ from core.extensions import (
     scan_extensions,
     uninstall_extensions,
 )
+from core.hpm_support import (
+    HPM_CHIP_CATALOG,
+    HPM_PROBES,
+    HpmSdkInstallation,
+    detect_hpm_sdks,
+    generate_hpm_vscode_project_config,
+    inspect_hpm_sdk_dir,
+)
 from core.project_migrator import (
+    ElfMemoryReport,
+    FirmwareOpResult,
     ProjectHealthItem,
     UvprojxInfo,
     analyze_elf_dma_risks,
+    analyze_elf_memory_usage,
+    detect_freertos_and_rtt,
     detect_project_name_and_chip,
     find_svd_for_chip,
     generate_clangd_for_cmake,
@@ -90,6 +102,7 @@ from core.project_migrator import (
     migrate_keil_to_cmake_mode_b,
     parse_uvprojx,
     patch_h7_linker_script,
+    run_openocd_firmware_op,
     scan_user_sources,
 )
 from core.vscode_config import (
@@ -305,6 +318,7 @@ class MainWindow(QMainWindow):
 
         self.env_report: Optional[EnvironmentReport] = None
         self.keil_installations: list[KeilInstallation] = []
+        self.hpm_sdks: list[HpmSdkInstallation] = []
         self.ext_items: list[ExtensionItem] = []
         self.parsed_uvprojx: Optional[UvprojxInfo] = None
         self.installed_tool_bins: dict[str, str] = {}
@@ -514,6 +528,7 @@ class MainWindow(QMainWindow):
         self.lbl_settings_info = QLabel("待扫描")
         self.lbl_keil_info = QLabel("待扫描")
         self.lbl_cubemx_info = QLabel("待扫描")
+        self.lbl_hpm_info = QLabel("待扫描")
         self.lbl_proxy_info = QLabel("待扫描")
         self.lbl_path_health_info = QLabel("待扫描")
         for lbl in (
@@ -521,6 +536,7 @@ class MainWindow(QMainWindow):
             self.lbl_settings_info,
             self.lbl_keil_info,
             self.lbl_cubemx_info,
+            self.lbl_hpm_info,
             self.lbl_proxy_info,
             self.lbl_path_health_info,
         ):
@@ -534,10 +550,12 @@ class MainWindow(QMainWindow):
         form.addWidget(self.lbl_keil_info, 2, 1)
         form.addWidget(QLabel("CubeMX："), 3, 0)
         form.addWidget(self.lbl_cubemx_info, 3, 1)
-        form.addWidget(QLabel("系统代理："), 4, 0)
-        form.addWidget(self.lbl_proxy_info, 4, 1)
-        form.addWidget(QLabel("User PATH："), 5, 0)
-        form.addWidget(self.lbl_path_health_info, 5, 1)
+        form.addWidget(QLabel("先楫 HPM："), 4, 0)
+        form.addWidget(self.lbl_hpm_info, 4, 1)
+        form.addWidget(QLabel("系统代理："), 5, 0)
+        form.addWidget(self.lbl_proxy_info, 5, 1)
+        form.addWidget(QLabel("User PATH："), 6, 0)
+        form.addWidget(self.lbl_path_health_info, 6, 1)
         form.setColumnStretch(1, 1)
         layout.addWidget(summary_box)
 
@@ -653,6 +671,12 @@ class MainWindow(QMainWindow):
 
         self.lbl_keil_info.setText(report.keil.note)
         self.lbl_cubemx_info.setText(report.cubemx.note)
+        if report.hpm_sdks:
+            self.lbl_hpm_info.setText(
+                f"探测到 {len(report.hpm_sdks)} 套 sdk_env：" + " | ".join(s.display_label for s in report.hpm_sdks)
+            )
+        else:
+            self.lbl_hpm_info.setText("未检测到先楫 HPM sdk_env（如需开发 HPM6750 等 RISC-V 可在第 3 页一键下载）")
 
         if report.proxy.enabled and report.proxy.url:
             self.lbl_proxy_info.setText(f"已启用（只读检测）：{report.proxy.url}")
@@ -736,9 +760,11 @@ class MainWindow(QMainWindow):
                 self.ed_cfg_arm_bin.setText(gcc_bin)
 
         self._populate_keil_installations(report.keil.installations)
+        self._populate_hpm_sdks(report.hpm_sdks)
         self._refresh_downloader_tool_status(report)
         self._refresh_local_svd_inventory()
         self._refresh_vscode_config_preview()
+        self._sync_flash_panel_defaults()
 
         # 按检测到的首个下载器设置默认接口
         if report.probes:
@@ -1046,7 +1072,7 @@ class MainWindow(QMainWindow):
             self.tbl_dl.setItem(row, 2, QTableWidgetItem("待体检"))
             self.tbl_dl.setItem(row, 3, QTableWidgetItem(spec.version))
             self.tbl_dl.setItem(row, 4, QTableWidgetItem(spec.description))
-        self.tbl_dl.setFixedHeight(195)
+        self.tbl_dl.setFixedHeight(225)
         tc_layout.addWidget(self.tbl_dl)
 
         dl_bar = QHBoxLayout()
@@ -1186,6 +1212,16 @@ class MainWindow(QMainWindow):
         }
         tool_map = {t.name: t for t in report.tools}
         for row, spec in enumerate(TOOLCHAIN_CATALOG):
+            if spec.key == "hpm-sdk-env":
+                if report.hpm_sdks:
+                    top_sdk = report.hpm_sdks[0]
+                    it = QTableWidgetItem(f"已装 {len(report.hpm_sdks)} 套 (最新 v{top_sdk.version or '?'})")
+                    _set_status_item(it, "ok")
+                else:
+                    it = QTableWidgetItem("未安装")
+                    _set_status_item(it, "missing")
+                self.tbl_dl.setItem(row, 2, it)
+                continue
             t = tool_map.get(key_to_tool.get(spec.key, spec.key))
             if t is None or not t.found:
                 it = QTableWidgetItem("未安装")
@@ -1779,14 +1815,16 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(14, 12, 14, 10)
         layout.setSpacing(8)
 
-        title = QLabel("工程配置、STM32H7 体检与 Keil 迁移")
+        title = QLabel("工程配置、内存审计、烧录急救与多平台迁移 (STM32 / HPM6750)")
         title.setStyleSheet("font-size: 13pt; font-weight: 600;")
         layout.addWidget(title)
 
         tabs = QTabWidget()
-        tabs.addTab(self._build_subtab_cmake_config(), "CubeMX CMake 一键配置")
-        tabs.addTab(self._build_subtab_h7_audit(), "STM32H7 链接脚本与 ELF DMA 体检")
-        tabs.addTab(self._build_subtab_keil_migrate(), "旧 Keil (.uvprojx) 解析与迁移")
+        tabs.addTab(self._build_subtab_cmake_config(), "CubeMX CMake 配置")
+        tabs.addTab(self._build_subtab_h7_audit(), "Flash/RAM 占用与 H7 审计")
+        tabs.addTab(self._build_subtab_firmware_flash(), "固件烧录与芯片急救")
+        tabs.addTab(self._build_subtab_hpm_vscode(), "HPM6750 先楫 (替代 SES)")
+        tabs.addTab(self._build_subtab_keil_migrate(), "旧 Keil (.uvprojx) 迁移")
         layout.addWidget(tabs)
         return page
 
@@ -1834,8 +1872,17 @@ class MainWindow(QMainWindow):
         self.chk_gen_vscode = QCheckBox(
             "生成 .vscode/tasks.json 与 launch.json（效果：解锁 F8 一键烧录 + F5 调试 + liveWatch 不停机实时看变量 + SVD 寄存器视图）"
         )
+        self.chk_gen_rtos = QCheckBox(
+            "开启 FreeRTOS 线程视图 (\"rtos\": \"FreeRTOS\")（效果：F5 调试实时看所有任务状态与栈剩余水位，防栈溢出）"
+        )
+        self.chk_gen_rtt = QCheckBox(
+            "开启 SEGGER RTT 高速日志 (rttConfig)（效果：通过 SWD 调试线输出毫秒级无阻塞日志，不占串口）"
+        )
         for c in (self.chk_gen_cmake_inject, self.chk_gen_clangd, self.chk_gen_vscode):
             c.setChecked(True)
+            layout.addWidget(c)
+        for c in (self.chk_gen_rtos, self.chk_gen_rtt):
+            c.setChecked(False)
             layout.addWidget(c)
 
         btn_row = QHBoxLayout()
@@ -1894,6 +1941,9 @@ class MainWindow(QMainWindow):
         svd = find_svd_for_chip(chip, search_roots)
         if svd:
             self.ed_proj_svd.setText(svd)
+        has_rtos, has_rtt = detect_freertos_and_rtt(chosen)
+        self.chk_gen_rtos.setChecked(has_rtos)
+        self.chk_gen_rtt.setChecked(has_rtt)
         self._refresh_project_health_table()
 
     def _apply_cmake_project_config(self) -> None:
@@ -1936,9 +1986,17 @@ class MainWindow(QMainWindow):
                     target_cfg=guess_openocd_target(chip),
                     probe_type=probe,
                     svd_path=svd,
+                    enable_rtos=self.chk_gen_rtos.isChecked(),
+                    enable_rtt=self.chk_gen_rtt.isChecked(),
                     backup_mgr=self.backup_mgr,
                 )
-                summary_lines.append(f"已生成调试与烧录配置：{t_path.name}, {l_path.name}")
+                extra_flags = []
+                if self.chk_gen_rtos.isChecked():
+                    extra_flags.append("FreeRTOS视图")
+                if self.chk_gen_rtt.isChecked():
+                    extra_flags.append("SEGGER RTT")
+                flag_txt = f"（含 {' + '.join(extra_flags)}）" if extra_flags else ""
+                summary_lines.append(f"已生成调试与烧录配置：{t_path.name}, {l_path.name}{flag_txt}")
 
             for line in summary_lines:
                 self.append_log(line)
@@ -1985,14 +2043,14 @@ class MainWindow(QMainWindow):
         ld_grid.setColumnStretch(1, 1)
         layout.addWidget(ld_box)
 
-        elf_box = QGroupBox("2. ELF 符号表 DMA 缓冲落区审计（检测误落 DTCMRAM 0x2000xxxx 与 D-Cache 提示）")
+        elf_box = QGroupBox("2. ELF 内存占用分析（Flash / RAM 进度 + Top 25 大符号排行 + H7 DTCMRAM DMA 审计，兼容 ARM & RISC-V）")
         elf_layout = QVBoxLayout(elf_box)
         elf_row = QHBoxLayout()
         self.ed_h7_elf = QLineEdit()
-        self.ed_h7_elf.setPlaceholderText("选择 build/Debug/*.elf")
+        self.ed_h7_elf.setPlaceholderText("选择 build/Debug/*.elf 或 HPM build/output/*.elf")
         btn_pick_elf = QPushButton("选择 .elf...")
         btn_pick_elf.clicked.connect(self._browse_h7_elf)
-        btn_audit_elf = QPushButton("解析 ELF 符号表")
+        btn_audit_elf = QPushButton("分析内存占用与 DMA 风险")
         btn_audit_elf.setObjectName("PrimaryBtn")
         btn_audit_elf.clicked.connect(self._audit_elf_action)
         elf_row.addWidget(QLabel("ELF 文件："))
@@ -2001,12 +2059,33 @@ class MainWindow(QMainWindow):
         elf_row.addWidget(btn_audit_elf)
         elf_layout.addLayout(elf_row)
 
-        self.lbl_elf_summary = QLabel("等待选择 .elf 并解析。")
+        self.lbl_elf_summary = QLabel("等待选择 .elf 并解析（自动识别同目录 .ld 容量上限并生成占用率进度条）。")
         self.lbl_elf_summary.setWordWrap(True)
         elf_layout.addWidget(self.lbl_elf_summary)
 
+        # 动态存储区进度条容器
+        self.mem_bars_widget = QWidget()
+        self.mem_bars_layout = QGridLayout(self.mem_bars_widget)
+        self.mem_bars_layout.setContentsMargins(0, 2, 0, 2)
+        self.mem_bars_layout.setSpacing(6)
+        elf_layout.addWidget(self.mem_bars_widget)
+
+        # 双表格：左 Top 25 最大符号排行，右 H7 DMA 风险审计
+        elf_tables_row = QHBoxLayout()
+
+        self.tbl_elf_top = QTableWidget(0, 4)
+        self.tbl_elf_top.setHorizontalHeaderLabels(["Top 25 符号", "类型", "归属区 / 地址", "大小"])
+        self.tbl_elf_top.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.tbl_elf_top.verticalHeader().setVisible(False)
+        thdr = self.tbl_elf_top.horizontalHeader()
+        thdr.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        thdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        thdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        thdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        elf_tables_row.addWidget(self.tbl_elf_top, stretch=1)
+
         self.tbl_elf_risks = QTableWidget(0, 5)
-        self.tbl_elf_risks.setHorizontalHeaderLabels(["风险", "符号名", "地址", "大小 (B)", "区域与说明"])
+        self.tbl_elf_risks.setHorizontalHeaderLabels(["H7风险", "符号名", "地址", "大小(B)", "区域与说明"])
         self.tbl_elf_risks.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.tbl_elf_risks.verticalHeader().setVisible(False)
         hdr = self.tbl_elf_risks.horizontalHeader()
@@ -2015,7 +2094,9 @@ class MainWindow(QMainWindow):
         hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
-        elf_layout.addWidget(self.tbl_elf_risks)
+        elf_tables_row.addWidget(self.tbl_elf_risks, stretch=1)
+
+        elf_layout.addLayout(elf_tables_row, stretch=1)
         layout.addWidget(elf_box, stretch=1)
         return w
 
@@ -2050,31 +2131,432 @@ class MainWindow(QMainWindow):
         if chosen:
             self.ed_h7_elf.setText(chosen)
 
+    def _resolve_nm_and_size_for_elf(self, elf_path: str) -> tuple[str, str]:
+        """根据 ELF 路径与架构自动挑选 arm-none-eabi-nm 或 riscv32-unknown-elf-nm。"""
+        # 检测 ELF e_machine 字段（偏移 18 字节，小端 uint16：0x28=ARM, 0xF3=RISC-V）
+        is_riscv = False
+        try:
+            head = Path(elf_path).read_bytes()[:24]
+            if len(head) >= 20 and head[:4] == b"\x7fELF":
+                e_machine = int.from_bytes(head[18:20], "little")
+                is_riscv = e_machine == 0xF3
+        except OSError:
+            pass
+
+        if is_riscv and self.hpm_sdks:
+            for sdk in self.hpm_sdks:
+                if sdk.nm_exe and Path(sdk.nm_exe).is_file():
+                    return sdk.nm_exe, sdk.size_exe
+
+        gcc_bin = self.ed_cfg_arm_bin.text().strip()
+        if gcc_bin:
+            nm = Path(gcc_bin) / "arm-none-eabi-nm.exe"
+            sz = Path(gcc_bin) / "arm-none-eabi-size.exe"
+            if nm.is_file():
+                return str(nm), str(sz) if sz.is_file() else ""
+        return "", ""
+
+    def _render_memory_region_bars(self, report: ElfMemoryReport) -> None:
+        while self.mem_bars_layout.count():
+            item = self.mem_bars_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+
+        for idx, reg in enumerate(report.regions[:6]):
+            row = idx // 2
+            col = (idx % 2) * 2
+            lbl = QLabel(f"{reg.name} ({reg.used / 1024.0:.1f} / {reg.length / 1024.0:.0f} KB)")
+            bar = QProgressBar()
+            bar.setRange(0, 100)
+            bar.setValue(int(round(reg.pct)))
+            bar.setFormat(f"{reg.pct:.1f}%")
+            if reg.pct >= 90.0:
+                bar.setStyleSheet("QProgressBar::chunk { background-color: #CF222E; }")
+            elif reg.pct >= 80.0:
+                bar.setStyleSheet("QProgressBar::chunk { background-color: #BF8700; }")
+            else:
+                bar.setStyleSheet("QProgressBar::chunk { background-color: #1A7F37; }")
+            self.mem_bars_layout.addWidget(lbl, row, col)
+            self.mem_bars_layout.addWidget(bar, row, col + 1)
+
     def _audit_elf_action(self) -> None:
         elf = self.ed_h7_elf.text().strip()
         if not elf:
             return
-        gcc_bin = self.ed_cfg_arm_bin.text().strip()
-        nm_path = str(Path(gcc_bin) / "arm-none-eabi-nm.exe") if gcc_bin else ""
+        nm_path, size_path = self._resolve_nm_and_size_for_elf(elf)
         if not nm_path or not Path(nm_path).is_file():
-            QMessageBox.warning(self, "提示", "未找到 arm-none-eabi-nm.exe，请先检查工具链体检页。")
+            QMessageBox.warning(self, "提示", "未找到对应架构的 nm 工具（arm-none-eabi-nm 或 riscv32-unknown-elf-nm）。")
             return
         try:
-            res = analyze_elf_dma_risks(elf, nm_path)
-            self.lbl_elf_summary.setText(f"{res.summary}\n{res.advice}")
-            all_rows = res.dtcm_risks + res.ram_d2_buffers
-            self.tbl_elf_risks.setRowCount(len(all_rows))
-            for r_idx, sym in enumerate(all_rows):
-                it_lv = QTableWidgetItem(sym.risk_level)
-                _set_status_item(it_lv, sym.risk_level)
-                self.tbl_elf_risks.setItem(r_idx, 0, it_lv)
-                self.tbl_elf_risks.setItem(r_idx, 1, QTableWidgetItem(sym.name))
-                self.tbl_elf_risks.setItem(r_idx, 2, QTableWidgetItem(f"0x{sym.address:08X}"))
-                self.tbl_elf_risks.setItem(r_idx, 3, QTableWidgetItem(str(sym.size)))
-                self.tbl_elf_risks.setItem(r_idx, 4, QTableWidgetItem(f"[{sym.region}] {sym.reason}"))
-            self.append_log(f"ELF 审计完成：{res.summary}")
+            ld_hint = self.ed_h7_ld.text().strip()
+            mem_rep = analyze_elf_memory_usage(elf, nm_path=nm_path, size_path=size_path, ld_path=ld_hint)
+            self._render_memory_region_bars(mem_rep)
+
+            self.tbl_elf_top.setRowCount(len(mem_rep.top_symbols))
+            for idx, sym in enumerate(mem_rep.top_symbols):
+                self.tbl_elf_top.setItem(idx, 0, QTableWidgetItem(sym.name))
+                self.tbl_elf_top.setItem(idx, 1, QTableWidgetItem(sym.kind))
+                self.tbl_elf_top.setItem(idx, 2, QTableWidgetItem(f"{sym.region} @ 0x{sym.address:08X}"))
+                sz_txt = f"{sym.size / 1024.0:.2f} KB" if sym.size >= 1024 else f"{sym.size} B"
+                self.tbl_elf_top.setItem(idx, 3, QTableWidgetItem(sz_txt))
+
+            if mem_rep.arch == "ARM":
+                res = analyze_elf_dma_risks(elf, nm_path)
+                self.lbl_elf_summary.setText(f"{mem_rep.summary}\n{res.summary}\n{res.advice}")
+                all_rows = res.dtcm_risks + res.ram_d2_buffers
+                self.tbl_elf_risks.setRowCount(len(all_rows))
+                for r_idx, sym in enumerate(all_rows):
+                    it_lv = QTableWidgetItem(sym.risk_level)
+                    _set_status_item(it_lv, sym.risk_level)
+                    self.tbl_elf_risks.setItem(r_idx, 0, it_lv)
+                    self.tbl_elf_risks.setItem(r_idx, 1, QTableWidgetItem(sym.name))
+                    self.tbl_elf_risks.setItem(r_idx, 2, QTableWidgetItem(f"0x{sym.address:08X}"))
+                    self.tbl_elf_risks.setItem(r_idx, 3, QTableWidgetItem(str(sym.size)))
+                    self.tbl_elf_risks.setItem(r_idx, 4, QTableWidgetItem(f"[{sym.region}] {sym.reason}"))
+            else:
+                self.lbl_elf_summary.setText(f"{mem_rep.summary}\n（当前为 RISC-V ELF，H7 DTCMRAM 审计仅针对 STM32H7）")
+                self.tbl_elf_risks.setRowCount(0)
+            self.append_log(f"ELF 内存与符号审计完成：{mem_rep.summary}")
         except Exception as exc:
             QMessageBox.warning(self, "解析失败", str(exc))
+
+    # ------------------------------------------------------------------
+    # 子页 5.3：独立固件一键烧录与芯片急救（P0-4）
+    # ------------------------------------------------------------------
+    def _build_subtab_firmware_flash(self) -> QWidget:
+        w = QWidget()
+        layout = QVBoxLayout(w)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(10)
+
+        intro = QLabel(
+            "用途：无需打开 VS Code / CubeProgrammer，直接拖入或选择 .elf / .hex / .bin 烧录；"
+            "芯片误配 SWD 引脚连不上时，可用「复位连接探测」或「全片擦除救砖」。"
+        )
+        intro.setStyleSheet("color: #57606A;")
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+
+        form_box = QGroupBox("烧录目标与 OpenOCD 参数")
+        grid = QGridLayout(form_box)
+
+        self.cb_fw_platform = QComboBox()
+        self.cb_fw_platform.addItems(["STM32 (ARM xPack OpenOCD)", "先楫 HPM (RISC-V OpenOCD)"])
+        self.cb_fw_platform.currentIndexChanged.connect(self._sync_flash_panel_defaults)
+
+        self.ed_fw_openocd = QLineEdit()
+        self.cb_fw_iface = QComboBox()
+        self.cb_fw_iface.setEditable(True)
+        self.cb_fw_target = QComboBox()
+        self.cb_fw_target.setEditable(True)
+
+        self.ed_fw_file = QLineEdit()
+        self.ed_fw_file.setPlaceholderText("选择待烧录固件：.elf / .hex / .bin")
+        btn_pick_fw = QPushButton("选择固件...")
+        btn_pick_fw.clicked.connect(self._browse_firmware_file)
+
+        self.ed_fw_bin_addr = QLineEdit("0x08000000")
+        self.ed_fw_bin_addr.setPlaceholderText("仅 .bin 固件生效，STM32 默认 0x08000000")
+
+        grid.addWidget(QLabel("芯片平台："), 0, 0)
+        grid.addWidget(self.cb_fw_platform, 0, 1, 1, 2)
+        grid.addWidget(QLabel("OpenOCD："), 1, 0)
+        grid.addWidget(self.ed_fw_openocd, 1, 1, 1, 2)
+        grid.addWidget(QLabel("下载器脚本："), 2, 0)
+        grid.addWidget(self.cb_fw_iface, 2, 1, 1, 2)
+        grid.addWidget(QLabel("目标脚本："), 3, 0)
+        grid.addWidget(self.cb_fw_target, 3, 1, 1, 2)
+        grid.addWidget(QLabel("固件文件："), 4, 0)
+        grid.addWidget(self.ed_fw_file, 4, 1)
+        grid.addWidget(btn_pick_fw, 4, 2)
+        grid.addWidget(QLabel(".bin 起始地址："), 5, 0)
+        grid.addWidget(self.ed_fw_bin_addr, 5, 1, 1, 2)
+        grid.setColumnStretch(1, 1)
+        layout.addWidget(form_box)
+
+        btn_row = QHBoxLayout()
+        self.btn_fw_flash = QPushButton("一键烧录并校验复位")
+        self.btn_fw_flash.setObjectName("PrimaryBtn")
+        self.btn_fw_flash.clicked.connect(lambda: self._run_firmware_op("flash"))
+
+        self.btn_fw_under_reset = QPushButton("复位连接探测 (Connect Under Reset)")
+        self.btn_fw_under_reset.clicked.connect(lambda: self._run_firmware_op("connect_under_reset"))
+
+        self.btn_fw_chip_info = QPushButton("读取芯片 Flash / 内核信息")
+        self.btn_fw_chip_info.clicked.connect(lambda: self._run_firmware_op("chip_info"))
+
+        self.btn_fw_erase = QPushButton("全片擦除救砖 (Mass Erase)")
+        self.btn_fw_erase.setObjectName("DangerBtn")
+        self.btn_fw_erase.clicked.connect(lambda: self._run_firmware_op("mass_erase"))
+
+        for b in (self.btn_fw_flash, self.btn_fw_under_reset, self.btn_fw_chip_info, self.btn_fw_erase):
+            btn_row.addWidget(b)
+        btn_row.addStretch()
+        layout.addLayout(btn_row)
+
+        self.txt_fw_output = QPlainTextEdit()
+        self.txt_fw_output.setReadOnly(True)
+        self.txt_fw_output.setPlaceholderText("烧录与芯片急救输出日志将在此显示...")
+        self.txt_fw_output.setStyleSheet(
+            "font-family: 'Consolas', 'Cascadia Mono', monospace; font-size: 8.5pt; background-color: #FAFBFD;"
+        )
+        layout.addWidget(self.txt_fw_output, stretch=1)
+
+        self._sync_flash_panel_defaults()
+        return w
+
+    def _sync_flash_panel_defaults(self) -> None:
+        is_hpm = self.cb_fw_platform.currentIndex() == 1
+        self.cb_fw_iface.clear()
+        self.cb_fw_target.clear()
+        if not is_hpm:
+            ocd = self.ed_cfg_openocd.text().strip() or self.ed_handshake_ocd.text().strip()
+            if ocd:
+                self.ed_fw_openocd.setText(ocd)
+            self.cb_fw_iface.addItems(["interface/cmsis-dap.cfg", "interface/stlink.cfg", "interface/jlink.cfg"])
+            self.cb_fw_target.addItems([
+                "target/stm32h7x.cfg",
+                "target/stm32f4x.cfg",
+                "target/stm32f1x.cfg",
+                "target/stm32g4x.cfg",
+                "target/stm32l4x.cfg",
+            ])
+            self.ed_fw_bin_addr.setText("0x08000000")
+        else:
+            sdk = self._selected_hpm_sdk() or (self.hpm_sdks[0] if self.hpm_sdks else None)
+            if sdk and sdk.openocd_exe:
+                self.ed_fw_openocd.setText(sdk.openocd_exe)
+            self.cb_fw_iface.addItems(list(HPM_PROBES.values()))
+            self.cb_fw_target.addItems([
+                "soc/hpm6750-single-core.cfg",
+                "soc/hpm6750-dual-core.cfg",
+                "soc/hpm5300.cfg",
+                "soc/hpm6280-single-core.cfg",
+                "soc/hpm6300.cfg",
+                "soc/hpm6800.cfg",
+            ])
+            self.ed_fw_bin_addr.setText("0x80000000")
+
+    def _browse_firmware_file(self) -> None:
+        chosen, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择固件文件",
+            r"E:\Gemini_Project",
+            "Firmware (*.elf *.hex *.bin);;All (*.*)",
+        )
+        if chosen:
+            self.ed_fw_file.setText(chosen)
+
+    def _run_firmware_op(self, action: str) -> None:
+        ocd = self.ed_fw_openocd.text().strip()
+        iface = self.cb_fw_iface.currentText().strip()
+        target = self.cb_fw_target.currentText().strip()
+        fw = self.ed_fw_file.text().strip()
+        bin_addr = self.ed_fw_bin_addr.text().strip()
+
+        if action == "flash" and not fw:
+            QMessageBox.information(self, "提示", "请先选择要烧录的 .elf / .hex / .bin 固件文件。")
+            return
+        if action == "mass_erase":
+            reply = QMessageBox.warning(
+                self,
+                "确认全片擦除 (Mass Erase)",
+                "全片擦除将清空目标芯片 Flash 中的全部程序与数据，确定继续？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+
+        is_hpm = self.cb_fw_platform.currentIndex() == 1
+        scripts_dir = ""
+        if is_hpm:
+            sdk = self._selected_hpm_sdk() or (self.hpm_sdks[0] if self.hpm_sdks else None)
+            if sdk:
+                scripts_dir = sdk.openocd_scripts_dir
+
+        self.txt_fw_output.setPlainText("正在通过 OpenOCD 执行硬件操作，请稍候...")
+
+        def _done(res: FirmwareOpResult) -> None:
+            self.txt_fw_output.setPlainText(
+                f"结果：{'[成功]' if res.ok else '[失败]'} {res.summary}\n"
+                f"命令：{res.command}\n\n"
+                f"{res.raw_output}"
+            )
+            self.append_log(f"硬件操作 [{action}]：{res.summary}")
+
+        self._start_worker(
+            f"OpenOCD {action}",
+            lambda: run_openocd_firmware_op(
+                openocd_path=ocd,
+                action=action,
+                interface_cfg=iface,
+                target_cfg=target,
+                firmware_path=fw,
+                bin_addr=bin_addr,
+                scripts_dir=scripts_dir,
+            ),
+            _done,
+        )
+
+    # ------------------------------------------------------------------
+    # 子页 5.4：先楫 HPM6750 等 RISC-V 芯片 VS Code 配置（替代 SES）（P2）
+    # ------------------------------------------------------------------
+    def _build_subtab_hpm_vscode(self) -> QWidget:
+        w = QWidget()
+        layout = QVBoxLayout(w)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(10)
+
+        desc = QLabel(
+            "用途：用 VS Code + CMake + Ninja + RISC-V GCC + 先楫 OpenOCD + clangd 替代 SEGGER Embedded Studio (SES)。\n"
+            "隔离机制：全部配置写入该 HPM 工程独立的 .vscode/ 与 .clangd，绝不污染 STM32 全局设置；支持多套 sdk_env 自由切换。"
+        )
+        desc.setStyleSheet("color: #0969DA;")
+        desc.setWordWrap(True)
+        layout.addWidget(desc)
+
+        box = QGroupBox("先楫 sdk_env 与 HPM 工程配置")
+        grid = QGridLayout(box)
+
+        sdk_row = QHBoxLayout()
+        self.cb_hpm_sdk = QComboBox()
+        self.cb_hpm_sdk.currentIndexChanged.connect(self._on_hpm_sdk_changed)
+        btn_rescan_hpm = QPushButton("重新探测")
+        btn_rescan_hpm.clicked.connect(self._rescan_hpm_sdks_action)
+        btn_pick_hpm_sdk = QPushButton("选 sdk_env...")
+        btn_pick_hpm_sdk.clicked.connect(self._browse_hpm_sdk_action)
+        sdk_row.addWidget(self.cb_hpm_sdk, stretch=1)
+        sdk_row.addWidget(btn_rescan_hpm)
+        sdk_row.addWidget(btn_pick_hpm_sdk)
+
+        self.lbl_hpm_sdk_detail = QLabel("待探测本机先楫 sdk_env...")
+        self.lbl_hpm_sdk_detail.setStyleSheet("color: #57606A;")
+        self.lbl_hpm_sdk_detail.setWordWrap(True)
+
+        self.cb_hpm_chip = QComboBox()
+        for k, meta in HPM_CHIP_CATALOG.items():
+            self.cb_hpm_chip.addItem(f"{k} — {meta['desc']}", userData=k)
+
+        self.cb_hpm_probe = QComboBox()
+        self.cb_hpm_probe.addItems(list(HPM_PROBES.keys()))
+
+        self.ed_hpm_proj_dir = QLineEdit()
+        self.ed_hpm_proj_dir.setPlaceholderText("选择 HPM CMake 工程根目录（含 CMakeLists.txt）")
+        btn_pick_hpm_proj = QPushButton("浏览工程...")
+        btn_pick_hpm_proj.clicked.connect(self._browse_hpm_project_dir)
+
+        self.ed_hpm_elf_rel = QLineEdit("build/output/demo.elf")
+
+        grid.addWidget(QLabel("选择 sdk_env："), 0, 0)
+        grid.addLayout(sdk_row, 0, 1, 1, 2)
+        grid.addWidget(QLabel("SDK 详情："), 1, 0)
+        grid.addWidget(self.lbl_hpm_sdk_detail, 1, 1, 1, 2)
+        grid.addWidget(QLabel("目标芯片/板卡："), 2, 0)
+        grid.addWidget(self.cb_hpm_chip, 2, 1, 1, 2)
+        grid.addWidget(QLabel("调试下载器："), 3, 0)
+        grid.addWidget(self.cb_hpm_probe, 3, 1, 1, 2)
+        grid.addWidget(QLabel("HPM 工程目录："), 4, 0)
+        grid.addWidget(self.ed_hpm_proj_dir, 4, 1)
+        grid.addWidget(btn_pick_hpm_proj, 4, 2)
+        grid.addWidget(QLabel("ELF 相对路径："), 5, 0)
+        grid.addWidget(self.ed_hpm_elf_rel, 5, 1, 1, 2)
+        grid.setColumnStretch(1, 1)
+        layout.addWidget(box)
+
+        btn_gen_hpm = QPushButton("一键生成 HPM VS Code 替代 SES 配置（settings + .clangd + tasks + launch）")
+        btn_gen_hpm.setObjectName("PrimaryBtn")
+        btn_gen_hpm.clicked.connect(self._apply_hpm_vscode_config)
+        layout.addWidget(btn_gen_hpm, alignment=Qt.AlignmentFlag.AlignLeft)
+
+        hpm_tip = QLabel(
+            "调试提示：RISC-V 芯片不使用 cortex-debug；推荐在 VS Code 安装插件 eclipse-cdt.gdb-debug（CDT GDB Debug Adapter），"
+            "安装后按 F5 即可通过生成的 launch.json 连上先楫 OpenOCD 单步断点调试。"
+        )
+        hpm_tip.setStyleSheet("color: #57606A;")
+        hpm_tip.setWordWrap(True)
+        layout.addWidget(hpm_tip)
+        layout.addStretch()
+        return w
+
+    def _populate_hpm_sdks(self, sdks: list[HpmSdkInstallation]) -> None:
+        self.hpm_sdks = list(sdks)
+        self.cb_hpm_sdk.blockSignals(True)
+        self.cb_hpm_sdk.clear()
+        if not self.hpm_sdks:
+            self.cb_hpm_sdk.addItem("未探测到先楫 sdk_env（可在第 3 页一键下载或手动选目录）", userData=None)
+        else:
+            for sdk in self.hpm_sdks:
+                self.cb_hpm_sdk.addItem(sdk.display_label, userData=sdk)
+        self.cb_hpm_sdk.blockSignals(False)
+        self._on_hpm_sdk_changed(self.cb_hpm_sdk.currentIndex())
+
+    def _selected_hpm_sdk(self) -> Optional[HpmSdkInstallation]:
+        data = self.cb_hpm_sdk.currentData()
+        return data if isinstance(data, HpmSdkInstallation) else None
+
+    def _on_hpm_sdk_changed(self, _index: int) -> None:
+        sdk = self._selected_hpm_sdk()
+        if sdk is None:
+            self.lbl_hpm_sdk_detail.setText("未选中 sdk_env：可在「工具链与离线包」页下载官方最新版到 E:\\Tools\\hpm_sdk_env。")
+            return
+        self.lbl_hpm_sdk_detail.setText(
+            f"版本：v{sdk.version or '未知'} | RISC-V GCC：{sdk.gcc_exe or '未找到'}\n"
+            f"HPM OpenOCD：{sdk.openocd_exe or '未找到'} | 脚本：{sdk.openocd_scripts_dir or '未找到'}"
+        )
+
+    def _rescan_hpm_sdks_action(self) -> None:
+        root = Path(self.ed_install_root.text().strip() or r"E:\Tools")
+        sdks = detect_hpm_sdks(extra_roots=[root / "hpm_sdk_env"])
+        self._populate_hpm_sdks(sdks)
+        self.append_log(f"先楫 sdk_env 探测完成：共发现 {len(sdks)} 套。")
+
+    def _browse_hpm_sdk_action(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(self, "选择先楫 sdk_env 根目录（含 hpm_sdk）", r"E:\Tools")
+        if not chosen:
+            return
+        inst = inspect_hpm_sdk_dir(chosen, source="Manual")
+        if inst is None:
+            QMessageBox.warning(self, "无效目录", f"在 {chosen} 下未找到 hpm_sdk 子目录。")
+            return
+        merged = [inst] + [s for s in self.hpm_sdks if os.path.normcase(s.root_dir) != os.path.normcase(inst.root_dir)]
+        self._populate_hpm_sdks(merged)
+
+    def _browse_hpm_project_dir(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(self, "选择 HPM 工程目录", r"E:\Tools\hpm_sdk_env\hpm_sdk\samples")
+        if chosen:
+            self.ed_hpm_proj_dir.setText(chosen)
+
+    def _apply_hpm_vscode_config(self) -> None:
+        sdk = self._selected_hpm_sdk()
+        if sdk is None:
+            QMessageBox.warning(self, "提示", "请先探测或选择有效的先楫 sdk_env 目录。")
+            return
+        proj_dir = self.ed_hpm_proj_dir.text().strip()
+        if not proj_dir or not Path(proj_dir).is_dir():
+            QMessageBox.warning(self, "提示", "请先选择有效的 HPM 工程目录。")
+            return
+        chip_key = self.cb_hpm_chip.currentData() or "HPM6750 (单核 / EVK2)"
+        probe_label = self.cb_hpm_probe.currentText()
+        elf_rel = self.ed_hpm_elf_rel.text().strip() or "build/output/demo.elf"
+        try:
+            files = generate_hpm_vscode_project_config(
+                project_dir=proj_dir,
+                sdk=sdk,
+                chip_key=chip_key,
+                probe_label=probe_label,
+                elf_rel_path=elf_rel,
+                backup_mgr=self.backup_mgr,
+            )
+            self._refresh_snapshots_table()
+            msg = (
+                f"已为 HPM 工程生成 VS Code 替代 SES 独立配置（使用 {sdk.display_label}）：\n"
+                + "\n".join(f"- {k}: {v}" for k, v in files.items())
+            )
+            self.append_log(msg.replace("\n", " | "))
+            QMessageBox.information(self, "HPM 配置完成", msg)
+        except Exception as exc:
+            QMessageBox.warning(self, "配置失败", str(exc))
 
     def _build_subtab_keil_migrate(self) -> QWidget:
         w = QWidget()
