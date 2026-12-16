@@ -15,7 +15,7 @@ import unittest
 from pathlib import Path
 
 from core.backup import BackupManager, parse_jsonc, read_jsonc_file
-from core.downloader import build_prepended_user_path, prepend_dirs_to_user_path
+from core.downloader import build_prepended_user_path, expand_download_candidates, prepend_dirs_to_user_path
 from core.env_scanner import inspect_openocd_integrity, scan_environment
 from core.extensions import classify_extension, clean_orphan_dirs, find_orphan_extension_dirs
 from core.project_migrator import (
@@ -158,6 +158,14 @@ class TestJsoncAndBackup(unittest.TestCase):
             self.assertEqual(loaded.preset_name, "RoboMaster-H7")
             self.assertTrue(loaded.proxy_enabled)
             self.assertEqual(loaded.proxy_url, "http://127.0.0.1:7890")
+
+    def test_download_mirror_candidate_order(self) -> None:
+        url = "https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-win.zip"
+        with_proxy = expand_download_candidates(url, proxy_url="http://127.0.0.1:7890")
+        no_proxy = expand_download_candidates(url, proxy_url="")
+        self.assertEqual(with_proxy[0], url)
+        self.assertTrue(no_proxy[0].startswith("https://gh-proxy.com/"))
+        self.assertEqual(no_proxy[-1], url)
 
 
 class TestExtensionsRules(unittest.TestCase):

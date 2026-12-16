@@ -16,12 +16,8 @@ Set-Location $ProjectRoot
 Write-Host "[1/3] 检查 Python 与 PyInstaller..." -ForegroundColor Cyan
 python --version
 
-$hasPyInstaller = $true
-try {
-    python -m PyInstaller --version | Out-Null
-} catch {
-    $hasPyInstaller = $false
-}
+python -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('PyInstaller') else 1)"
+$hasPyInstaller = ($LASTEXITCODE -eq 0)
 
 if (-not $hasPyInstaller) {
     if ($InstallPyInstaller) {
