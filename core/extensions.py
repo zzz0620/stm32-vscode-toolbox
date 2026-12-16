@@ -164,6 +164,44 @@ def scan_extensions(code_cmd: str, extensions_dir: Path | str) -> list[Extension
     return orphans + active
 
 
+def _dir_size_bytes(path: Path) -> int:
+    total = 0
+    try:
+        for root, _, files in os.walk(path):
+            for fname in files:
+                try:
+                    total += (Path(root) / fname).stat().st_size
+                except OSError:
+                    continue
+    except OSError:
+        return 0
+    return total
+
+
+def compute_extensions_summary(items: list[ExtensionItem]) -> dict[str, object]:
+    """统计插件健康汇总：全家桶就绪率、冲突数、冗余数、孤儿目录数及磁盘占用 MB。"""
+    active_ids = {i.ext_id.lower() for i in items if i.category != "orphan"}
+    bundle_ids = [ext_id.lower() for ext_id, _ in RECOMMENDED_BUNDLE]
+    installed_bundle = [b for b in bundle_ids if b in active_ids]
+    missing_bundle = [ext_id for ext_id, _ in RECOMMENDED_BUNDLE if ext_id.lower() not in active_ids]
+
+    conflicts = [i for i in items if i.category == "conflict"]
+    redundants = [i for i in items if i.category == "redundant"]
+    orphans = [i for i in items if i.category == "orphan"]
+    orphan_bytes = sum(_dir_size_bytes(Path(o.location)) for o in orphans if o.location)
+
+    return {
+        "total": len(items),
+        "bundle_installed": len(installed_bundle),
+        "bundle_total": len(bundle_ids),
+        "missing_bundle": missing_bundle,
+        "conflict_count": len(conflicts),
+        "redundant_count": len(redundants),
+        "orphan_count": len(orphans),
+        "orphan_mb": round(orphan_bytes / 1048576.0, 2),
+    }
+
+
 def uninstall_extensions(
     code_cmd: str,
     ext_ids: list[str],

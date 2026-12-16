@@ -89,6 +89,14 @@ class ElfDmaAuditResult:
 
 
 @dataclass
+class ProjectHealthItem:
+    name: str
+    status: str  # "ok" | "warning" | "missing"
+    detail: str
+    impact: str
+
+
+@dataclass
 class UvprojxInfo:
     uvprojx_path: str
     project_root: str
@@ -118,6 +126,101 @@ def guess_mcpu(device: str) -> str:
         if prefix in upper:
             return mcpu
     return "cortex-m4"
+
+
+def inspect_project_health(project_dir: Path | str) -> list[ProjectHealthItem]:
+    """只读执行 CubeMX CMake 工程 6 项健康状态体检，并说明缺失影响。"""
+    root = Path(project_dir)
+    items: list[ProjectHealthItem] = []
+
+    # 1. CMakeLists.txt
+    cmake_file = root / "CMakeLists.txt"
+    if cmake_file.is_file():
+        items.append(ProjectHealthItem("CMakeLists.txt", "ok", "已存在", "CMake 构建入口正常"))
+    else:
+        items.append(ProjectHealthItem("CMakeLists.txt", "missing", "缺失", "无法使用 CMake 编译，需先在 CubeMX 选 Toolchain=CMake 生成"))
+
+    # 2. CMakePresets.json
+    presets_file = root / "CMakePresets.json"
+    if presets_file.is_file():
+        items.append(ProjectHealthItem("CMakePresets.json", "ok", "已存在", "F7/CMake Tools 可直接识别 Debug Preset"))
+    else:
+        items.append(ProjectHealthItem("CMakePresets.json", "warning", "未发现", "CubeMX 6.11+ 生成 CMake 工程时会附带此文件"))
+
+    # 3. compile_commands.json
+    cc_candidates = [
+        root / "build" / "Debug" / "compile_commands.json",
+        root / "build" / "compile_commands.json",
+    ]
+    cc_found = next((p for p in cc_candidates if p.is_file()), None)
+    if cc_found is not None:
+        items.append(
+            ProjectHealthItem(
+                "compile_commands.json",
+                "ok",
+                str(cc_found.relative_to(root).as_posix()),
+                "clangd 可准确解析全部头文件路径与宏定义",
+            )
+        )
+    else:
+        items.append(
+            ProjectHealthItem(
+                "compile_commands.json",
+                "warning",
+                "尚未生成（需先执行一次 CMake 配置/编译）",
+                "生成前 clangd 无法补全或跳转 HAL 库头文件；配好后按一次 F7 即可生成",
+            )
+        )
+
+    # 4. .clangd
+    clangd_file = root / ".clangd"
+    if clangd_file.is_file():
+        txt = clangd_file.read_text(encoding="utf-8", errors="ignore")
+        if "Drivers/.*" in txt:
+            items.append(ProjectHealthItem(".clangd", "ok", "已配置（含 Drivers/.* 静默）", "打开官方库头文件无假红线"))
+        else:
+            items.append(ProjectHealthItem(".clangd", "warning", "已存在但未屏蔽 Drivers/.*", "打开 HAL 头文件可能出现孤立头文件假红线，建议覆盖更新"))
+    else:
+        items.append(ProjectHealthItem(".clangd", "missing", "未生成", "勾选下方「生成 .clangd」可消除 GCC 专用参数与 HAL 假报错"))
+
+    # 5. .vscode/tasks.json & launch.json
+    tasks_ok = (root / ".vscode" / "tasks.json").is_file()
+    launch_file = root / ".vscode" / "launch.json"
+    launch_ok = launch_file.is_file()
+    if tasks_ok and launch_ok:
+        l_txt = launch_file.read_text(encoding="utf-8", errors="ignore")
+        has_lw = "liveWatch" in l_txt
+        items.append(
+            ProjectHealthItem(
+                ".vscode 调试/烧录配置",
+                "ok" if has_lw else "warning",
+                "tasks + launch 已就绪（含 liveWatch）" if has_lw else "已存在，但未开启 liveWatch",
+                "F8 一键编译烧录与 F5 调试正常" if has_lw else "建议一键更新以开启调试不停机实时变量监控 (liveWatch)",
+            )
+        )
+    else:
+        items.append(
+            ProjectHealthItem(
+                ".vscode 调试/烧录配置",
+                "missing",
+                f"tasks={'有' if tasks_ok else '缺'}, launch={'有' if launch_ok else '缺'}",
+                "缺失后无法按 F8 一键烧录或 F5 进入 Cortex-Debug 调试",
+            )
+        )
+
+    # 6. STM32H7 .ram_d2 检查
+    ld_files = list(root.glob("*.ld"))
+    h7_ld = next((p for p in ld_files if "H7" in p.name.upper()), None)
+    if h7_ld is not None:
+        chk = inspect_h7_linker_script(h7_ld)
+        if chk.has_ram_d2_section:
+            items.append(ProjectHealthItem("STM32H7 .ram_d2", "ok", f"{h7_ld.name} 已包含", "DMA1/DMA2 外设缓冲可放入 RAM_D2 避免传输失败"))
+        else:
+            items.append(ProjectHealthItem("STM32H7 .ram_d2", "missing", f"{h7_ld.name} 缺失 .ram_d2", "H7 DMA1/2 无法访问 DTCMRAM，建议去「STM32H7 体检」子页一键补入"))
+    else:
+        items.append(ProjectHealthItem("STM32H7 .ram_d2", "ok", "非 H7 工程，无需此段", "F1/F4/G4 等系列无 DTCMRAM 隔离限制"))
+
+    return items
 
 
 def detect_project_name_and_chip(project_dir: Path | str) -> tuple[str, str]:

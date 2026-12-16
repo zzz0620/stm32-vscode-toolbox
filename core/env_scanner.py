@@ -125,6 +125,13 @@ class HandshakeResult:
 
 
 @dataclass
+class CubeMXInfo:
+    found: bool
+    exe_path: str = ""
+    note: str = ""
+
+
+@dataclass
 class EnvironmentReport:
     vscode: VSCodePaths
     keil: KeilInfo
@@ -134,6 +141,8 @@ class EnvironmentReport:
     tools: list[ToolCheckResult]
     probes: list[HardwareDevice]
     com_ports: list[HardwareDevice]
+    cubemx: CubeMXInfo = field(default_factory=lambda: CubeMXInfo(found=False, note="未检测"))
+    user_path_length: int = 0
 
 
 def _run_hidden(cmd: list[str], timeout: float = 5.0) -> tuple[int, str, str]:
@@ -886,11 +895,120 @@ def test_openocd_handshake(
     )
 
 
+def detect_cubemx() -> CubeMXInfo:
+    """只读检测本机 STM32CubeMX 安装路径。"""
+    candidates = [
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "STMicroelectronics" / "STM32Cube" / "STM32CubeMX" / "STM32CubeMX.exe",
+        Path(r"C:\Program Files\STMicroelectronics\STM32Cube\STM32CubeMX\STM32CubeMX.exe"),
+        Path(r"D:\STMicroelectronics\STM32Cube\STM32CubeMX\STM32CubeMX.exe"),
+        Path(r"E:\STMicroelectronics\STM32Cube\STM32CubeMX\STM32CubeMX.exe"),
+        Path(r"E:\Software\STM32CubeMX\STM32CubeMX.exe"),
+        Path(r"E:\Software\STMicroelectronics\STM32Cube\STM32CubeMX\STM32CubeMX.exe"),
+    ]
+    user_paths, machine_paths = get_env_paths()
+    for p in user_paths + machine_paths:
+        candidates.append(Path(p) / "STM32CubeMX.exe")
+
+    for cand in candidates:
+        if cand.is_file():
+            resolved = str(cand.resolve())
+            return CubeMXInfo(found=True, exe_path=resolved, note=f"已安装：{resolved}")
+    return CubeMXInfo(found=False, note="未在常见路径发现 STM32CubeMX（生成新 CMake 工程时需要）")
+
+
+def list_installed_keil_packs(rte_path: str) -> list[str]:
+    """只读盘点指定 Keil RTEPATH 目录下已安装的 CMSIS Pack 列表（如 Keil.STM32H7xx_DFP 4.1.1）。"""
+    if not rte_path:
+        return []
+    root = Path(rte_path)
+    if not root.is_dir():
+        return []
+
+    installed: list[str] = []
+    try:
+        for vendor_dir in sorted(root.iterdir()):
+            if not vendor_dir.is_dir() or vendor_dir.name.startswith("."):
+                continue
+            for pack_dir in sorted(vendor_dir.iterdir()):
+                if not pack_dir.is_dir() or pack_dir.name.startswith("."):
+                    continue
+                versions = sorted(
+                    [v.name for v in pack_dir.iterdir() if v.is_dir() and not v.name.startswith(".")],
+                    reverse=True,
+                )
+                if versions:
+                    installed.append(f"{vendor_dir.name}.{pack_dir.name} ({', '.join(versions[:2])})")
+    except OSError:
+        return []
+    return installed
+
+
+def list_local_svd_files(svd_dir: Path | str) -> list[str]:
+    """只读盘点指定独立 SVD 目录中已存在的 .svd 文件名。"""
+    p = Path(svd_dir)
+    if not p.is_dir():
+        return []
+    try:
+        return sorted(f.name for f in p.glob("*.svd") if f.is_file())
+    except OSError:
+        return []
+
+
+def compute_readiness_summary(report: EnvironmentReport) -> list[tuple[str, str, str]]:
+    """计算 5 项环境就绪总览：返回 [(模块名, 状态 ok/warn/err, 一句话说明)]。"""
+    tool_map = {t.name: t for t in report.tools}
+    summary: list[tuple[str, str, str]] = []
+
+    # 1. 编译链 (GCC + CMake + Ninja)
+    missing_build = [k for k in ("arm-none-eabi-gcc", "cmake", "ninja") if not tool_map.get(k) or not tool_map[k].found]
+    if not missing_build:
+        summary.append(("编译链", "ok", "GCC + CMake + Ninja 就绪"))
+    else:
+        summary.append(("编译链", "err", f"缺少 {', '.join(missing_build)}"))
+
+    # 2. 代码补全 (clangd)
+    cl = tool_map.get("clangd")
+    if cl and cl.found and cl.status == "ok":
+        summary.append(("代码补全", "ok", f"{cl.version} 就绪"))
+    elif cl and cl.found:
+        summary.append(("代码补全", "warn", "本机已装但未进 PATH（可在第 4 页写绝对路径）"))
+    else:
+        summary.append(("代码补全", "err", "未安装 clangd"))
+
+    # 3. 烧录调试 (OpenOCD 完整版)
+    ocd = tool_map.get("openocd")
+    has_full_ocd = bool(ocd and any(c.status == "ok" for c in ocd.candidates))
+    if ocd and ocd.status == "ok":
+        summary.append(("OpenOCD", "ok", "完整版已生效"))
+    elif has_full_ocd:
+        summary.append(("OpenOCD", "warn", "已有完整版，但 PATH 中存在裁剪版冲突（第 4 页写绝对路径可规避）"))
+    else:
+        summary.append(("OpenOCD", "err", "缺少完整版 OpenOCD 0.12"))
+
+    # 4. VS Code & CubeMX
+    if report.vscode.found:
+        cm_tag = " + CubeMX" if report.cubemx.found else ""
+        summary.append(("IDE 环境", "ok", f"VS Code{cm_tag} 已定位"))
+    else:
+        summary.append(("IDE 环境", "err", "未定位到 VS Code"))
+
+    # 5. 硬件下载器
+    if report.probes:
+        names = ", ".join(p.kind for p in report.probes[:2])
+        summary.append(("硬件下载器", "ok", f"已接入 {names}"))
+    else:
+        summary.append(("硬件下载器", "warn", "未插入下载器（不影响写代码和编译）"))
+
+    return summary
+
+
 def scan_environment() -> EnvironmentReport:
     """执行完整环境与硬件体检。"""
     vscode = detect_vscode()
     keil = detect_keil()
+    cubemx = detect_cubemx()
     proxy = detect_system_proxy()
+    raw_user_path = get_raw_user_path()
     user_paths, machine_paths = get_env_paths()
     tools = scan_toolchain(
         user_paths=user_paths,
@@ -907,4 +1025,6 @@ def scan_environment() -> EnvironmentReport:
         tools=tools,
         probes=probes,
         com_ports=com_ports,
+        cubemx=cubemx,
+        user_path_length=len(raw_user_path),
     )

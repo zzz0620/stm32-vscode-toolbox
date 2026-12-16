@@ -1,35 +1,33 @@
-# STM32 VS Code Toolbox (V1.1)
+# STM32 VS Code Toolbox (V1.2)
 
 面向 STM32 开发者与机器人战队的桌面配置与迁移工具（Python 3.13 + PySide6），用于在 5 分钟内完成「VS Code + CMake + Arm GNU GCC + Ninja + clangd + OpenOCD + Cortex-Debug」开发环境部署及旧 Keil 工程迁移。
 
 ## 核心功能（6 栏导航）
 
 1. **环境与硬件体检**
-   - 自动只读检测 VS Code 路径、`settings.json` / `keybindings.json`、Keil MDK-ARM (`cpackget.exe` 与 Packs 目录) 及系统代理。
+   - 顶部 **5 项环境就绪总览条**（编译链 / 代码补全 / OpenOCD 完整版 / IDE 环境 / 硬件下载器），打开即知能否开工。
+   - 自动只读检测 VS Code 路径、`settings.json` / `keybindings.json`、STM32CubeMX、Keil 多实例 (`MDK-ARM` / `C51` / `C251` / `C166`)、`User PATH` 条目数与长度预警及系统代理。
    - 扫描 `User / Machine PATH` 及本地核心工具（`arm-none-eabi-gcc`、`arm-none-eabi-gdb`、`cmake`、`ninja`、`openocd`、`clangd`），自动标红缺失 `stm32h7x.cfg` / `scripts` 的裁剪版 OpenOCD 等 PATH 冲突。
    - 扫描已接入 USB 下载器（`CMSIS-DAP / DAPLink`、`ST-Link`、`J-Link`）与可用串口 `COMx`，支持一键 OpenOCD 硬件握手测试（区分「连上芯片 / 只连上下载器未见芯片 / 未检测到下载器」）。
 
 2. **VS Code 插件管理**
-   - 读取全部已激活插件并对照 `extensions.json` 查出磁盘上的孤儿残留目录。
-   - 按嵌入式规则表自动分类标注（推荐保留 / 与 `clangd` 冲突 / 重复冗余 / 孤儿目录），支持勾选批量卸载、一键清理孤儿目录、一键安装 `CMake + clangd + Cortex-Debug` 调试全家桶。
+   - 顶部实时展示插件健康汇总（全家桶就绪率、冲突数、冗余数、孤儿残留数及可释放体积 MB）与操作效果说明。
+   - 读取全部已激活插件并对照 `extensions.json` 查出磁盘上的孤儿残留目录，按嵌入式规则表分类标注，支持勾选批量卸载、一键清理孤儿目录、一键安装 `CMake + clangd + Cortex-Debug` 调试全家桶。
 
 3. **工具链与离线包**
-   - 自定义安装根目录（默认 `E:\Tools\`，不硬编码 C 盘），支持代理开关与实时进度下载解压 `xPack OpenOCD 0.12`、`clangd`、`Ninja`、`CMake`、`Arm GNU Toolchain`。
+   - 下载表新增「本机状态」列避免重复下载；自定义安装根目录（默认 `E:\Tools\`，不硬编码 C 盘），支持代理开关与无 VPN 国内镜像自动回退下载解压工具链。
    - 支持一键前置写入当前用户 `User PATH`（自动备份原值、绝不删除已有路径、绝不修改 `Machine PATH`）。
-   - **免 Keil 独立 `.svd` 芯片库**：从开源 `cmsis-svd-data` 拉取各型号 `.svd` 保存到 `<根目录>\svd\`。
-   - **Keil Pack 镜像离线安装（27 项官方 Pack + 多 Keil 实例探测）**：覆盖 STM32 全系列 22 个家族（F0/F1/F2/F3/F4/F7/G0/G4/H5/H7/H7RS/C0/N6/L0/L1/L4/L5/U0/U5/WB/WBA/WL）及 ARM CMSIS 6 / DSP / FreeRTOS / Compiler / Driver；支持无代理国内镜像自动回退；自动只读探测本机所有 Keil（区分 `MDK-ARM` / `C51` / `C251` / `C166` 与真实 `RTEPATH`），下载后可勾选“仅下载 `.pack`”或“自动安装配置到选中的 Keil MDK-ARM”，也支持将本地已有 `.pack` 一键导入目标 Keil。
+   - **免 Keil 独立 `.svd` 芯片库**：明确标注“纯 VS Code 调试看外设寄存器用”，自动清点本地已有 `.svd`，支持按型号从 `cmsis-svd-data` 拉取。
+   - **Keil Pack 镜像离线安装（27 项官方 Pack + 多 Keil 实例探测）**：明确标注“仅 Keil MDK-ARM 使用”，自动清点所选 Keil 已安装 Pack 清单与版本，支持按需“仅下载 `.pack`”或“自动安装配置到选中的 Keil MDK-ARM”，也支持将本地 `.pack` 一键导入。
 
 4. **体感配置、快捷键与战队预设**
-   - JSONC 容错合并写入 `settings.json`（兼容注释与尾随逗号，严格保留全部无关原有字段），支持 `clangd`、`CMake + Ninja`、`Cortex-Debug`、`material-icon-theme`、编码防乱码、丝滑滚动/光标、彩色括号、`stickyScroll`。
-   - 一键绑定 Keil 肌肉记忆快捷键到 `keybindings.json`：`F7` 编译、`F8` 编译并烧录（不覆盖已有冲突绑定）。
-   - 支持导出 / 导入 `.json` 战队标准预设。
+   - 每项配置均标明**“改了什么 → 带来什么体感提升”**及当前实时状态（`[已生效]` / `[未配置]` / `[待更新]`），右侧提供**「应用前变更预览」**并显式标明原无关字段（如 `claudeCode.*`）安全保留。
+   - 一键绑定 Keil 肌肉记忆快捷键到 `keybindings.json`：`F7` 编译、`F8` 编译并烧录（实时展示当前绑定状态，不覆盖冲突绑定）；支持导出 / 导入 `.json` 战队标准预设。
 
 5. **工程配置与 Keil 迁移**
-   - **CubeMX CMake 一键配置**：扫描 `User/` 等自建目录写入 `CMakeLists.txt`；生成 `.clangd`（含 `Drivers/.*` 假报错屏蔽）；生成 `.vscode/tasks.json` 与 `launch.json`（开启 `liveWatch` + 自动匹配 `.svd` 与下载器）。
-   - **STM32H7 专属体检与修补**：检查并一键补入 `STM32H7xx_FLASH.ld` 的 `.ram_d2 >RAM_D2` 段；调用 `arm-none-eabi-nm` 审计 `.elf` 符号表，筛查误落 `DTCMRAM (0x2000xxxx)` 的疑似 DMA 缓冲并给出 D-Cache 维护提示。
-   - **旧 Keil `.uvprojx` 解析与迁移**：
-     - 模式 A（零侵入）：在老工程根目录直接生成自包含 `.clangd`，实现 VS Code 0 红线毫秒跳转。
-     - 模式 B（迁入 CMake）：提取业务源码、头文件路径与宏合并写入 CubeMX 生成的新 `CMakeLists.txt`（不硬转 Keil `.sct` 与启动汇编）。
+   - **CubeMX CMake 一键配置**：内置 **工程 6 项健康状态体检**（`CMakeLists.txt` / `CMakePresets.json` / `compile_commands.json` / `.clangd` / `.vscode` / `H7 .ram_d2`）；扫描 `User/` 等自建目录写入 `CMakeLists.txt`，生成 `.clangd`（含 `Drivers/.*` 假报错屏蔽）与 `.vscode/tasks.json` / `launch.json`（开启 `liveWatch` + 自动匹配 `.svd` 与下载器）。
+   - **STM32H7 专属体检与修补**：附 H7 DTCMRAM/DMA 避坑说明，检查并一键补入 `STM32H7xx_FLASH.ld` 的 `.ram_d2 >RAM_D2` 段；调用 `arm-none-eabi-nm` 审计 `.elf` 符号表并给出 D-Cache 维护提示。
+   - **旧 Keil `.uvprojx` 解析与迁移**：清晰对比模式 A（零侵入 `.clangd`）与模式 B（迁入 CubeMX CMake，不硬转 `.sct` 与启动汇编）。
 
 6. **备份回滚与实时日志**
    - 每次修改 `settings.json`、`keybindings.json`、`User PATH`、工程配置文件前均在 `backups/` 生成时间戳快照，支持一键还原。

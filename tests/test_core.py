@@ -24,11 +24,19 @@ from core.downloader import (
 )
 from core.env_scanner import (
     KeilInstallation,
+    compute_readiness_summary,
     detect_keil_installations,
     inspect_openocd_integrity,
+    list_installed_keil_packs,
     scan_environment,
 )
-from core.extensions import classify_extension, clean_orphan_dirs, find_orphan_extension_dirs
+from core.extensions import (
+    ExtensionItem,
+    classify_extension,
+    clean_orphan_dirs,
+    compute_extensions_summary,
+    find_orphan_extension_dirs,
+)
 from core.project_migrator import (
     analyze_elf_dma_risks,
     detect_project_name_and_chip,
@@ -38,6 +46,7 @@ from core.project_migrator import (
     generate_vscode_tasks_and_launch,
     inject_cmake_lists,
     inspect_h7_linker_script,
+    inspect_project_health,
     migrate_keil_to_cmake_mode_b,
     parse_uvprojx,
     patch_h7_linker_script,
@@ -51,6 +60,9 @@ from core.vscode_config import (
     apply_vscode_settings,
     export_team_preset,
     import_team_preset,
+    inspect_keybindings_status,
+    inspect_settings_status,
+    preview_settings_changes,
 )
 
 SAMPLE_KEIL_DIR = Path(r"E:\Gemini_Project\project_003_stm32_tb6612_motor")
@@ -178,6 +190,35 @@ class TestJsoncAndBackup(unittest.TestCase):
         self.assertTrue(no_proxy[0].startswith("https://gh-proxy.com/"))
         self.assertEqual(no_proxy[-1], url)
 
+    def test_settings_status_and_change_preview(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            sfile = tmp / "settings.json"
+            sfile.write_text(
+                '{"claudeCode.token": "keep", "files.autoGuessEncoding": false}',
+                encoding="utf-8",
+            )
+            hints = ToolchainPathHints(
+                clangd_path=r"E:\Tools\clangd\bin\clangd.exe",
+                ninja_path=r"E:\Tools\ninja\ninja.exe",
+                openocd_path=r"E:\Tools\openocd\bin\openocd.exe",
+            )
+            statuses = inspect_settings_status(sfile, hints)
+            self.assertEqual(statuses["apply_disable_auto_guess_encoding"][0], "applied")
+            self.assertEqual(statuses["apply_clangd"][0], "unset")
+
+            lines = preview_settings_changes(sfile, SettingsOptions(), hints)
+            joined = "\n".join(lines)
+            self.assertIn("[新增] clangd.path", joined)
+            self.assertIn("[不变] files.autoGuessEncoding", joined)
+            self.assertIn("claudeCode.*", joined)
+
+            kb = tmp / "keybindings.json"
+            kb.write_text('[{"key": "f7", "command": "workbench.action.tasks.build"}]', encoding="utf-8")
+            kb_st = inspect_keybindings_status(kb)
+            self.assertIn("已生效", kb_st["f7"])
+            self.assertIn("未绑定", kb_st["f8"])
+
 
 class TestExtensionsRules(unittest.TestCase):
     def test_classify_and_orphan_cleanup(self) -> None:
@@ -198,6 +239,17 @@ class TestExtensionsRules(unittest.TestCase):
             self.assertEqual(len(orphans), 1)
             self.assertEqual(orphans[0].ext_id, "old.orphan-ext-1.0.0")
 
+            summary = compute_extensions_summary(
+                [
+                    *orphans,
+                    ExtensionItem("llvm-vs-code-extensions.vscode-clangd", "0.1.30", "recommended", ""),
+                    ExtensionItem("ms-vscode.cpptools", "1.20.0", "conflict", ""),
+                ]
+            )
+            self.assertEqual(summary["bundle_installed"], 1)
+            self.assertEqual(summary["conflict_count"], 1)
+            self.assertEqual(summary["orphan_count"], 1)
+
             res = clean_orphan_dirs(ext_root, [orphans[0].location])
             self.assertTrue(res[0][1])
             self.assertFalse(orphan_dir.exists())
@@ -214,6 +266,14 @@ class TestLocalReadonlyEnvironment(unittest.TestCase):
         # 核验串口名称中文无乱码
         for com in report.com_ports:
             self.assertNotIn("\ufffd", com.name, f"串口名称不应出现编码乱码：{com.name}")
+
+        # 核验 5 项环境就绪总览与 User PATH 字符长度统计
+        readiness = compute_readiness_summary(report)
+        self.assertEqual(len(readiness), 5)
+        self.assertGreater(report.user_path_length, 0)
+        if report.keil.packs_dir and Path(report.keil.packs_dir).is_dir():
+            packs = list_installed_keil_packs(report.keil.packs_dir)
+            self.assertIsInstance(packs, list)
 
         # 核验裁剪版 OpenOCD 冲突检测能力（本机裁剪版 OpenOCD 缺 scripts/stm32h7x.cfg）
         trimmed_candidates = [
@@ -296,10 +356,16 @@ class TestRealSamplesIsolated(unittest.TestCase):
         if not SAMPLE_H7_DIR.is_dir():
             self.skipTest("样本工程 project_004 不存在")
 
-        # 1. 原工程 .ld 只读体检（已知含 .ram_d2）
+        # 1. 原工程 .ld 只读体检（已知含 .ram_d2）与工程 6 项健康状态
         orig_check = inspect_h7_linker_script(SAMPLE_H7_LD)
         self.assertTrue(orig_check.is_h7)
         self.assertTrue(orig_check.has_ram_d2_section)
+
+        health_items = inspect_project_health(SAMPLE_H7_DIR)
+        self.assertEqual(len(health_items), 6)
+        h_map = {h.name: h.status for h in health_items}
+        self.assertEqual(h_map["CMakeLists.txt"], "ok")
+        self.assertEqual(h_map["STM32H7 .ram_d2"], "ok")
 
         # 2. 在临时目录副本测试：删去 .ram_d2 -> 检出缺失 -> 一键补入 -> 回滚还原
         with tempfile.TemporaryDirectory() as td:
