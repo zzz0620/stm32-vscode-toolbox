@@ -1,29 +1,64 @@
-"""STM32 VS Code Toolbox 核心模块非破坏性自动化测试套件。
+"""STM32 VS Code Toolbox 核心模块非破坏性自动化测试。
 
 安全约束：
-- 本机环境扫描仅执行只读查询，绝不修改本机 User/Machine PATH、注册表或真实 VS Code 配置；
-- 绝不修改真实样本工程 project_003 与 project_004，所有写测试均在临时目录副本上执行。
+- 只读查询本机环境，绝不修改真实 User/Machine PATH、注册表或 VS Code 配置；
+- 绝不修改样本工程，所有写操作都在临时目录副本上执行。
+
+本机依赖（缺失时会以 skipped 明确显示，而不是静默通过）：
+- 样本工程：环境变量 TOOLBOX_SAMPLE_KEIL / TOOLBOX_SAMPLE_H7 / TOOLBOX_SAMPLE_SES，
+  未设置时默认查找与本项目同级的 project_003_* / project_004_* 目录；
+- Arm GCC：TOOLBOX_ARM_GCC_BIN，或 PATH / 常见目录中的 arm-none-eabi-gcc；
+- ARM.CMSIS-DSP Pack：%LOCALAPPDATA%\\Arm\\Packs 或 TOOLBOX_PACKS_DIR。
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
+from unittest import mock
 
-from core.backup import BackupManager, parse_jsonc, read_jsonc_file
+from core.backup import BackupManager
+from core.chip_db import guess_mcpu, guess_openocd_target, profile_from_flags
+from core.cmake_ops import (
+    CMakeParseError,
+    append_link_library,
+    detect_project_name_and_chip,
+    inject_cmake_lists,
+    inject_items_into_cmake_text,
+    parse_cmake_commands,
+    scan_user_sources,
+)
 from core.downloader import (
     KEIL_PACK_REPOS,
+    TOOLCHAIN_CATALOG,
+    USER_PATH_SAFE_LIMIT,
+    ToolDownloadSpec,
+    _safe_extract_zip,
     build_prepended_user_path,
+    download_and_install_tool,
     expand_download_candidates,
     install_keil_pack_to_keil,
     prepend_dirs_to_user_path,
 )
+from core.elf_audit import (
+    analyze_elf_dma_risks,
+    analyze_elf_memory_usage,
+    inspect_h7_linker_script,
+    parse_ld_memory_regions,
+    patch_h7_linker_script,
+    pick_linker_script,
+    read_elf_header,
+    resolve_binutils_for_elf,
+)
 from core.env_scanner import (
     KeilInstallation,
+    _extra_local_candidates,
     compute_readiness_summary,
     detect_keil_installations,
     generate_newcomer_acceptance_report,
@@ -38,38 +73,36 @@ from core.extensions import (
     compute_extensions_summary,
     find_orphan_extension_dirs,
 )
+from core.flash_ops import build_openocd_command, run_openocd_firmware_op
 from core.hpm_support import (
     HpmSdkInstallation,
     detect_hpm_sdks,
-    detect_ses_installations,
     generate_hpm_vscode_project_config,
     generate_ses_clangd_and_compile_commands,
     generate_ses_vscode_tasks_and_launch,
     parse_emproject,
 )
-from core.project_migrator import (
-    analyze_elf_dma_risks,
-    analyze_elf_memory_usage,
+from core.jsonc import merge_jsonc_array_text, merge_jsonc_object_text, parse_jsonc, read_jsonc_file
+from core.keil_migrate import (
     build_cmsis_dsp_gcc_static_lib,
-    configure_shared_lib_clangd,
-    detect_freertos_and_rtt,
-    detect_project_name_and_chip,
-    find_svd_for_chip,
-    generate_clangd_for_cmake,
     generate_clangd_for_keil_mode_a,
-    generate_stm32_workspace_settings,
-    generate_vscode_tasks_and_launch,
-    inject_cmake_lists,
-    inspect_h7_linker_script,
-    inspect_project_health,
     migrate_keil_to_cmake_mode_b,
     parse_uvprojx,
-    patch_h7_linker_script,
-    read_shared_lib_clangd_target,
-    run_openocd_firmware_op,
     scan_keil_gcc_compatibility,
-    scan_user_sources,
-    verify_project_build_and_clangd,
+    strip_c_comments,
+)
+from core.paths import default_tools_root, local_appdata
+from core.proc import CancelToken, TaskCancelled, run_process
+from core.project_verify import verify_project_build_and_clangd
+from core.stm32_workspace import (
+    configure_shared_lib_clangd,
+    detect_freertos_and_rtt,
+    find_svd_for_chip,
+    generate_clangd_for_cmake,
+    generate_stm32_workspace_settings,
+    generate_vscode_tasks_and_launch,
+    inspect_project_health,
+    read_shared_lib_clangd_target,
 )
 from core.vscode_config import (
     SettingsOptions,
@@ -83,807 +116,859 @@ from core.vscode_config import (
     inspect_settings_status,
     preview_settings_changes,
 )
+from core.vscode_workspace import ps_quote, resolve_layout, tcl_brace
+from core.winenv import REG_EXPAND_SZ, REG_SZ, choose_value_type
 
-SAMPLE_KEIL_DIR = Path(r"E:\Gemini_Project\project_003_stm32_tb6612_motor")
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+_SIBLINGS = PROJECT_ROOT.parent
+
+
+def _sample(env: str, default: Path) -> Path:
+    raw = os.environ.get(env, "").strip()
+    return Path(raw) if raw else default
+
+
+SAMPLE_KEIL_DIR = _sample("TOOLBOX_SAMPLE_KEIL", _SIBLINGS / "project_003_stm32_tb6612_motor")
 SAMPLE_KEIL_UVPROJX = SAMPLE_KEIL_DIR / "MDK-ARM" / "project_003_stm32_tb6612_motor.uvprojx"
-SAMPLE_H7_DIR = Path(r"E:\Gemini_Project\project_004_H743_LCD_ST7796_CubeMX")
+SAMPLE_H7_DIR = _sample("TOOLBOX_SAMPLE_H7", _SIBLINGS / "project_004_H743_LCD_ST7796_CubeMX")
 SAMPLE_H7_LD = SAMPLE_H7_DIR / "STM32H743XX_FLASH.ld"
 SAMPLE_H7_ELF = SAMPLE_H7_DIR / "build" / "Debug" / "H743_LCD_ST7796.elf"
+SAMPLE_SES_EMP = Path(os.environ["TOOLBOX_SAMPLE_SES"]) if os.environ.get("TOOLBOX_SAMPLE_SES") else None
 
 
-class TestJsoncAndBackup(unittest.TestCase):
-    def test_jsonc_comments_urls_and_trailing_commas(self) -> None:
-        raw = """
+def find_arm_gcc_bin() -> Path | None:
+    raw = os.environ.get("TOOLBOX_ARM_GCC_BIN", "").strip()
+    if raw and (Path(raw) / "arm-none-eabi-gcc.exe").is_file():
+        return Path(raw)
+    which = shutil.which("arm-none-eabi-gcc")
+    if which:
+        return Path(which).parent
+    hits = _extra_local_candidates("arm-none-eabi-gcc.exe")
+    return hits[0].parent if hits else None
+
+
+def find_packs_dir() -> Path | None:
+    raw = os.environ.get("TOOLBOX_PACKS_DIR", "").strip()
+    for cand in ([Path(raw)] if raw else []) + [local_appdata() / "Arm" / "Packs"]:
+        if (cand / "ARM" / "CMSIS-DSP").is_dir():
+            return cand
+    return None
+
+
+def no_drive_letters(text: str) -> list[str]:
+    return re.findall(r"[A-Za-z]:[/\\]", text)
+
+
+# ======================================================================
+class TestJsonc(unittest.TestCase):
+    def test_comments_urls_escapes_and_trailing_commas(self) -> None:
+        raw = r"""
         {
-            // 单行注释，确保 URL 内双斜杠不被误删
+            // 单行注释，URL 内双斜杠不得被误删
             "claudeCode.apiBaseUrl": "https://example.internal/v1",
-            "claudeCode.apiKey": "sk-dummy-preserve-me",
-            "pattern": "/* keep comment tokens inside string */",
+            "pattern": "/* keep */ // keep",
+            "escaped": "a\"//b\\",
             /* 多行块注释
-               第二行注释说明 */
-            "editor.fontSize": 14,
+               第二行 */
             "arr": [1, 2, 3,],
         }
         """
         data = parse_jsonc(raw)
         self.assertEqual(data["claudeCode.apiBaseUrl"], "https://example.internal/v1")
-        self.assertEqual(data["claudeCode.apiKey"], "sk-dummy-preserve-me")
-        self.assertEqual(data["pattern"], "/* keep comment tokens inside string */")
+        self.assertEqual(data["pattern"], "/* keep */ // keep")
+        self.assertEqual(data["escaped"], 'a"//b\\')
         self.assertEqual(data["arr"], [1, 2, 3])
 
-    def test_settings_preserve_unrelated_keys_and_rollback(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            tmp = Path(td)
-            settings_file = tmp / "settings.json"
-            original_raw = (
-                "{\n"
-                '    // 保留原有 claudeCode 配置\n'
-                '    "claudeCode.secretToken": "MUST_NOT_BE_LOST",\n'
-                '    "cmake.configureSettings": {"EXISTING_VAR": "1"},\n'
-                "}\n"
-            )
-            settings_file.write_text(original_raw, encoding="utf-8")
-            mgr = BackupManager(tmp / "backups")
+    def test_merge_preserves_comments_and_line_comments(self) -> None:
+        src = '{\n    // 我的注释\n    "editor.fontSize": 14, // 行尾\n    "keep": true,\n}\n'
+        res = merge_jsonc_object_text(src, {"editor.fontSize": 16, "new.key": {"a": 1}})
+        self.assertTrue(res.preserved_format)
+        self.assertIn("// 我的注释", res.text)
+        self.assertIn('"editor.fontSize": 16, // 行尾', res.text)
+        self.assertEqual(parse_jsonc(res.text), {"editor.fontSize": 16, "keep": True, "new.key": {"a": 1}})
 
-            snap_id, updated_keys = apply_vscode_settings(
-                settings_path=settings_file,
-                options=SettingsOptions(),
-                paths=ToolchainPathHints(
-                    clangd_path=r"E:\Tools\clangd\bin\clangd.exe",
-                    ninja_path=r"E:\Tools\ninja\ninja.exe",
-                    openocd_path=r"E:\Tools\openocd\bin\openocd.exe",
-                    arm_gcc_bin_dir=r"C:\ArmGNU\14.3.Rel1\bin",
-                ),
-                backup_mgr=mgr,
-            )
-            self.assertIn("clangd.path", updated_keys)
-            after = read_jsonc_file(settings_file)
-            self.assertEqual(after["claudeCode.secretToken"], "MUST_NOT_BE_LOST")
-            self.assertEqual(after["cmake.configureSettings"]["EXISTING_VAR"], "1")
-            self.assertEqual(after["cmake.configureSettings"]["CMAKE_MAKE_PROGRAM"], "E:/Tools/ninja/ninja.exe")
-            self.assertEqual(after["material-icon-theme.opacity"], 1)
-            self.assertFalse(after["files.autoGuessEncoding"])
-            self.assertEqual(after["editor.inlayHints.enabled"], "offUnlessPressed")
+        arr = merge_jsonc_array_text('// kb\n[\n  {"key": "f7"}, // c\n]\n', {}, [{"key": "f8"}])
+        self.assertTrue(arr.preserved_format)
+        self.assertIn('{"key": "f7"}, // c', arr.text)
+        self.assertEqual(len(parse_jsonc(arr.text)), 2)
 
-            # 测试一键回滚还原（恢复含注释的原始字节）
-            msg = mgr.restore_snapshot(snap_id)
-            self.assertIn("已还原文件", msg)
-            self.assertEqual(settings_file.read_text(encoding="utf-8"), original_raw)
+    def test_merge_empty_and_comment_only_files(self) -> None:
+        self.assertEqual(parse_jsonc(merge_jsonc_object_text("", {"a": 1}).text), {"a": 1})
+        r = merge_jsonc_object_text("// only comment\n", {"a": 1})
+        self.assertIn("// only comment", r.text)
+        self.assertEqual(parse_jsonc(r.text), {"a": 1})
 
-    def test_keybindings_conflict_protection(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            tmp = Path(td)
-            kb_file = tmp / "keybindings.json"
-            kb_file.write_text(
-                '[\n  // 已有自定义 f7 绑定\n  {"key": "f7", "command": "my.custom.action"},\n]\n',
-                encoding="utf-8",
-            )
-            mgr = BackupManager(tmp / "backups")
-            snap_id, applied, conflicts = apply_keil_keybindings(kb_file, "cmsis-dap", mgr)
-            self.assertTrue(snap_id)
-            self.assertEqual(len(conflicts), 1)
-            self.assertIn("F7", conflicts[0])
-            self.assertEqual(len(applied), 1)
-            self.assertIn("F8", applied[0])
 
-            loaded = read_jsonc_file(kb_file)
-            f7_items = [x for x in loaded if x.get("key") == "f7"]
-            f8_items = [x for x in loaded if x.get("key") == "f8"]
-            self.assertEqual(f7_items[0]["command"], "my.custom.action")
-            self.assertEqual(f8_items[0]["args"], "Flash (OpenOCD DAP-Link)")
-
-    def test_user_path_prepend_and_rollback_mocked(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            mgr = BackupManager(Path(td) / "backups")
-            fake_env = {"user_path": r"E:\OldTool\bin;C:\Existing\bin"}
-
-            snap_id, new_val = prepend_dirs_to_user_path(
-                [r"E:\Tools\openocd\bin", r"C:\Existing\bin"],
-                backup_mgr=mgr,
-                current_path_reader=lambda: fake_env["user_path"],
-                user_path_writer=lambda v: fake_env.__setitem__("user_path", v),
-            )
-            self.assertTrue(new_val.startswith(r"E:\Tools\openocd\bin;"))
-            self.assertIn(r"E:\OldTool\bin", new_val)
-            # 去重检查：C:\Existing\bin 仅出现一次
-            self.assertEqual(len(new_val.split(";")), 3)
-
-            # 还原 User PATH
-            mgr.restore_snapshot(snap_id, user_path_writer=lambda v: fake_env.__setitem__("user_path", v))
-            self.assertEqual(fake_env["user_path"], r"E:\OldTool\bin;C:\Existing\bin")
-
-    def test_team_preset_roundtrip(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            dest = Path(td) / "preset.json"
-            preset = TeamPreset(preset_name="RoboMaster-H7", tools_root=r"E:\Tools", proxy_enabled=True, proxy_url="http://127.0.0.1:7890")
-            export_team_preset(preset, dest)
-            loaded = import_team_preset(dest)
-            self.assertEqual(loaded.preset_name, "RoboMaster-H7")
-            self.assertTrue(loaded.proxy_enabled)
-            self.assertEqual(loaded.proxy_url, "http://127.0.0.1:7890")
-
-    def test_download_mirror_candidate_order(self) -> None:
-        url = "https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-win.zip"
-        with_proxy = expand_download_candidates(url, proxy_url="http://127.0.0.1:7890")
-        no_proxy = expand_download_candidates(url, proxy_url="")
-        self.assertEqual(with_proxy[0], url)
-        self.assertTrue(no_proxy[0].startswith("https://gh-proxy.com/"))
-        self.assertEqual(no_proxy[-1], url)
-
-    def test_settings_status_and_change_preview(self) -> None:
+# ======================================================================
+class TestBackupAndUserPath(unittest.TestCase):
+    def test_settings_keep_unrelated_keys_comments_and_rollback(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             sfile = tmp / "settings.json"
-            sfile.write_text(
-                '{"claudeCode.token": "keep", "files.autoGuessEncoding": false}',
-                encoding="utf-8",
-            )
-            hints = ToolchainPathHints(
-                clangd_path=r"E:\Tools\clangd\bin\clangd.exe",
-                ninja_path=r"E:\Tools\ninja\ninja.exe",
-                openocd_path=r"E:\Tools\openocd\bin\openocd.exe",
-            )
-            statuses = inspect_settings_status(sfile, hints)
-            self.assertEqual(statuses["apply_disable_auto_guess_encoding"][0], "applied")
-            self.assertEqual(statuses["apply_clangd"][0], "unset")
-
-            lines = preview_settings_changes(sfile, SettingsOptions(), hints)
-            joined = "\n".join(lines)
-            self.assertIn("[新增] clangd.path", joined)
-            self.assertIn("[不变] files.autoGuessEncoding", joined)
-            self.assertIn("claudeCode.*", joined)
-
-            kb = tmp / "keybindings.json"
-            kb.write_text('[{"key": "f7", "command": "workbench.action.tasks.build"}]', encoding="utf-8")
-            kb_st = inspect_keybindings_status(kb)
-            self.assertIn("已生效", kb_st["f7"])
-            self.assertIn("未绑定", kb_st["f8"])
-
-
-class TestExtensionsRules(unittest.TestCase):
-    def test_classify_and_orphan_cleanup(self) -> None:
-        self.assertEqual(classify_extension("ms-vscode.cpptools")[0], "conflict")
-        self.assertEqual(classify_extension("llvm-vs-code-extensions.vscode-clangd")[0], "recommended")
-
-        with tempfile.TemporaryDirectory() as td:
-            ext_root = Path(td)
-            (ext_root / "llvm-vs-code-extensions.vscode-clangd-0.1.30").mkdir()
-            orphan_dir = ext_root / "old.orphan-ext-1.0.0"
-            orphan_dir.mkdir()
-            (ext_root / "extensions.json").write_text(
-                json.dumps([{"relativeLocation": "llvm-vs-code-extensions.vscode-clangd-0.1.30"}]),
-                encoding="utf-8",
-            )
-
-            orphans = find_orphan_extension_dirs(ext_root)
-            self.assertEqual(len(orphans), 1)
-            self.assertEqual(orphans[0].ext_id, "old.orphan-ext-1.0.0")
-
-            summary = compute_extensions_summary(
-                [
-                    *orphans,
-                    ExtensionItem("llvm-vs-code-extensions.vscode-clangd", "0.1.30", "recommended", ""),
-                    ExtensionItem("ms-vscode.cpptools", "1.20.0", "conflict", ""),
-                ]
-            )
-            self.assertEqual(summary["bundle_installed"], 1)
-            self.assertEqual(summary["conflict_count"], 1)
-            self.assertEqual(summary["orphan_count"], 1)
-
-            res = clean_orphan_dirs(ext_root, [orphans[0].location])
-            self.assertTrue(res[0][1])
-            self.assertFalse(orphan_dir.exists())
-
-
-class TestLocalReadonlyEnvironment(unittest.TestCase):
-    def test_scan_local_environment_and_openocd_conflict(self) -> None:
-        report = scan_environment()
-        tool_map = {t.name: t for t in report.tools}
-        for key in ("arm-none-eabi-gcc", "cmake", "ninja", "openocd", "clangd"):
-            self.assertIn(key, tool_map)
-
-        # 核验串口名称中文无乱码
-        for com in report.com_ports:
-            self.assertNotIn("\ufffd", com.name, f"串口名称不应出现编码乱码：{com.name}")
-
-        # 核验 5 项环境就绪总览与 User PATH 字符长度统计
-        readiness = compute_readiness_summary(report)
-        self.assertEqual(len(readiness), 5)
-        self.assertGreaterEqual(report.user_path_length, 0)
-        if report.keil.packs_dir and Path(report.keil.packs_dir).is_dir():
-            packs = list_installed_keil_packs(report.keil.packs_dir)
-            self.assertIsInstance(packs, list)
-
-        # 隔离验证裁剪版 OpenOCD 冲突检测能力（跨机不依赖特定盘符）
-        with tempfile.TemporaryDirectory() as td:
-            fake_trimmed = Path(td) / "openocd.exe"
-            fake_trimmed.write_bytes(b"MZ")
-            st, _ = inspect_openocd_integrity(fake_trimmed)
-            self.assertEqual(st, "conflict")
-
-    def test_keil_multi_instance_detection_and_pack_catalog(self) -> None:
-        self.assertGreaterEqual(len(KEIL_PACK_REPOS), 25)
-        for name, meta in KEIL_PACK_REPOS.items():
-            self.assertTrue(meta.get("fallback_url"), f"{name} 必须配置 fallback_url")
-            self.assertTrue(meta.get("category"), f"{name} 必须配置 category")
-
-        installs = detect_keil_installations()
-        types = {i.product_type for i in installs}
-        if Path(r"E:\Keil_v5\MDK\TOOLS.INI").is_file():
-            self.assertIn("MDK-ARM", types)
-            mdk = next(i for i in installs if i.product_type == "MDK-ARM")
-            self.assertTrue(mdk.supports_arm_pack)
-            self.assertTrue(bool(mdk.rte_path))
-        if Path(r"E:\Keil_v5\TOOLS.INI").is_file():
-            self.assertIn("C251", types)
-            c251 = next(i for i in installs if i.product_type == "C251")
-            self.assertFalse(c251.supports_arm_pack)
-
-        # 验证误将 ARM .pack 配置给 C251 时被严格拦截
-        with tempfile.TemporaryDirectory() as td:
-            fake_pack = Path(td) / "dummy.pack"
-            fake_pack.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
-            fake_c251 = KeilInstallation(product_type="C251", root_dir=td, supports_arm_pack=False)
-            with self.assertRaises(ValueError):
-                install_keil_pack_to_keil(fake_pack, keil_install=fake_c251)
-
-
-class TestRealSamplesIsolated(unittest.TestCase):
-    def test_keil_uvprojx_parse_and_dual_mode_migration(self) -> None:
-        if not SAMPLE_KEIL_UVPROJX.is_file():
-            self.skipTest("样本工程 project_003 不存在")
-
-        info = parse_uvprojx(SAMPLE_KEIL_UVPROJX)
-        self.assertIn("STM32F103", info.device)
-        self.assertEqual(info.mcpu, "cortex-m3")
-        self.assertEqual(info.openocd_target, "target/stm32f1x.cfg")
-        self.assertIn("USE_HAL_DRIVER", info.defines)
-        self.assertTrue(len(info.user_sources) > 0)
-        self.assertTrue(any("startup_stm32f103xb.s" in s for s in info.skipped_files))
-
-        # 在临时副本中测试模式 A 与模式 B，绝不触碰原工程
-        with tempfile.TemporaryDirectory() as td:
-            tmp = Path(td)
+            original = '{\n    // 保留注释\n    "claudeCode.secretToken": "MUST_NOT_BE_LOST",\n    "cmake.configureSettings": {"EXISTING_VAR": "1"},\n}\n'
+            sfile.write_text(original, encoding="utf-8")
             mgr = BackupManager(tmp / "backups")
-
-            # 模式 A 临时目录
-            fake_keil_root = tmp / "keil_copy"
-            fake_keil_root.mkdir()
-            info_copy = parse_uvprojx(SAMPLE_KEIL_UVPROJX)
-            info_copy.project_root = str(fake_keil_root)
-            clangd_path = generate_clangd_for_keil_mode_a(info_copy, backup_mgr=mgr)
-            clangd_text = clangd_path.read_text(encoding="utf-8")
-            self.assertIn("-mcpu=cortex-m3", clangd_text)
-            self.assertIn("PathMatch: Drivers/.*", clangd_text)
-
-            # 模式 B：基于 project_004 的 CMakeLists.txt 副本测试合并
-            if (SAMPLE_H7_DIR / "CMakeLists.txt").is_file():
-                cmake_copy = tmp / "CMakeLists.txt"
-                shutil.copy2(SAMPLE_H7_DIR / "CMakeLists.txt", cmake_copy)
-                res = migrate_keil_to_cmake_mode_b(info, cmake_copy, backup_mgr=mgr)
-                self.assertTrue(len(res["added_sources"]) > 0)
-                self.assertTrue(len(res["skipped_files"]) > 0)
-                updated_cmake = cmake_copy.read_text(encoding="utf-8")
-                self.assertIn(info.user_sources[0], updated_cmake)
-
-    def test_h7_cmake_config_ld_patch_and_elf_audit(self) -> None:
-        if not SAMPLE_H7_DIR.is_dir():
-            self.skipTest("样本工程 project_004 不存在")
-
-        # 1. 原工程 .ld 只读体检（已知含 .ram_d2）与工程 6 项健康状态
-        orig_check = inspect_h7_linker_script(SAMPLE_H7_LD)
-        self.assertTrue(orig_check.is_h7)
-        self.assertTrue(orig_check.has_ram_d2_section)
-
-        health_items = inspect_project_health(SAMPLE_H7_DIR)
-        self.assertEqual(len(health_items), 6)
-        h_map = {h.name: h.status for h in health_items}
-        self.assertEqual(h_map["CMakeLists.txt"], "ok")
-        self.assertEqual(h_map["STM32H7 .ram_d2"], "ok")
-
-        # 2. 在临时目录副本测试：删去 .ram_d2 -> 检出缺失 -> 一键补入 -> 回滚还原
-        with tempfile.TemporaryDirectory() as td:
-            tmp = Path(td)
-            mgr = BackupManager(tmp / "backups")
-            proj_copy = tmp / "h7_copy"
-            proj_copy.mkdir()
-            shutil.copy2(SAMPLE_H7_DIR / "CMakeLists.txt", proj_copy / "CMakeLists.txt")
-            shutil.copy2(SAMPLE_H7_LD, proj_copy / "STM32H743XX_FLASH.ld")
-            (proj_copy / "User").mkdir()
-            (proj_copy / "User" / "new_sensor.c").write_text("int sensor_init(void){return 0;}\n", encoding="utf-8")
-            (proj_copy / "User" / "new_sensor.h").write_text("#pragma once\n", encoding="utf-8")
-
-            # 测试删除 .ram_d2 后检出并一键补入
-            ld_copy = proj_copy / "STM32H743XX_FLASH.ld"
-            ld_text = ld_copy.read_text(encoding="utf-8")
-            stripped_ld = re.sub(r"\.ram_d2\b[\s\S]*?>RAM_D2", "", ld_text)
-            ld_copy.write_text(stripped_ld, encoding="utf-8")
-
-            missing_chk = inspect_h7_linker_script(ld_copy)
-            self.assertFalse(missing_chk.has_ram_d2_section)
-
-            patched, msg = patch_h7_linker_script(ld_copy, backup_mgr=mgr)
-            self.assertTrue(patched, msg)
-            fixed_chk = inspect_h7_linker_script(ld_copy)
-            self.assertTrue(fixed_chk.has_ram_d2_section)
-
-            # 测试 CMakeLists 注入 + .clangd + tasks/launch 生成
-            name, chip = detect_project_name_and_chip(proj_copy)
-            self.assertEqual(name, "H743_LCD_ST7796")
-            self.assertIn("STM32H743", chip)
-
-            srcs, incs = scan_user_sources(proj_copy)
-            inj = inject_cmake_lists(proj_copy / "CMakeLists.txt", srcs, incs, backup_mgr=mgr)
-            self.assertIn("User/new_sensor.c", inj["added_sources"])
-
-            clangd_file = generate_clangd_for_cmake(proj_copy, backup_mgr=mgr)
-            self.assertIn("Drivers/.*", clangd_file.read_text(encoding="utf-8"))
-
-            svd = find_svd_for_chip(chip, [Path(r"C:\Users\1\AppData\Local\Arm\Packs")])
-            s_path = generate_stm32_workspace_settings(
-                project_dir=proj_copy,
-                ninja_path=r"E:\Tools\hpm_sdk_env\tools\ninja\ninja.exe",
-                openocd_path=r"E:\Tools\openocd\bin\openocd.exe",
-                arm_gcc_bin_dir=r"C:\ArmGNU\14.3.Rel1\bin",
-                backup_mgr=mgr,
-            )
-            ws_obj = json.loads(s_path.read_text(encoding="utf-8"))
-            self.assertTrue(ws_obj["cmake.configureOnOpen"])
-            self.assertEqual(ws_obj["editor.inlayHints.enabled"], "offUnlessPressed")
-            self.assertEqual(ws_obj["cortex-debug.openocdPath"], "E:/Tools/openocd/bin/openocd.exe")
-
-            t_path, l_path = generate_vscode_tasks_and_launch(
-                project_dir=proj_copy,
-                project_name=name,
-                openocd_path=r"E:\Tools\openocd\bin\openocd.exe",
-                target_cfg="target/stm32h7x.cfg",
-                probe_type="cmsis-dap",
-                svd_path=svd,
-                enable_rtos=True,
-                enable_rtt=True,
-                backup_mgr=mgr,
-            )
-            tasks_obj = json.loads(t_path.read_text(encoding="utf-8"))
-            self.assertFalse(tasks_obj["tasks"][0]["presentation"]["echo"])
-            self.assertNotIn("|", tasks_obj["tasks"][0]["command"])
-            self.assertTrue(any(t["label"] == "CMake: Rebuild Debug" for t in tasks_obj["tasks"]))
-            launch_obj = json.loads(l_path.read_text(encoding="utf-8"))
-            cfg0 = launch_obj["configurations"][0]
-            self.assertTrue(cfg0["liveWatch"]["enabled"])
-            self.assertEqual(cfg0["rtos"], "FreeRTOS")
-            self.assertTrue(cfg0["rttConfig"]["enabled"])
-            self.assertTrue(t_path.is_file())
-
-        # 3. 只读解析真实 ELF 符号表 + Flash/RAM 占用与 Top 25 排行
-        nm_exe = Path(r"C:\ArmGNU\14.3.Rel1\bin\arm-none-eabi-nm.exe")
-        if SAMPLE_H7_ELF.is_file() and nm_exe.is_file():
-            audit = analyze_elf_dma_risks(SAMPLE_H7_ELF, str(nm_exe))
-            self.assertGreater(audit.total_symbols, 10)
-            self.assertIn("D-Cache", audit.advice)
-
-            mem = analyze_elf_memory_usage(SAMPLE_H7_ELF, str(nm_exe), ld_path=str(SAMPLE_H7_LD))
-            self.assertEqual(mem.arch, "ARM")
-            self.assertGreater(mem.text_bytes, 0)
-            self.assertGreaterEqual(len(mem.regions), 4)
-            self.assertGreater(len(mem.top_symbols), 5)
-
-        # 4. 只读检测 FreeRTOS（project_003 含 FreeRTOS）与烧录参数校验
-        if SAMPLE_KEIL_DIR.is_dir():
-            has_rtos, _ = detect_freertos_and_rtt(SAMPLE_KEIL_DIR)
-            self.assertTrue(has_rtos)
-        bad_op = run_openocd_firmware_op(r"Z:\nonexistent\openocd.exe", "chip_info", "interface/cmsis-dap.cfg", "target/stm32h7x.cfg")
-        self.assertFalse(bad_op.ok)
-
-    def test_hpm_sdk_detection_and_vscode_config_generation(self) -> None:
-        sdks = detect_hpm_sdks()
-        if not sdks:
-            self.skipTest("本机未检测到先楫 HPM sdk_env")
-        top = sdks[0]
-        self.assertTrue(Path(top.hpm_sdk_base).is_dir())
-        self.assertTrue(Path(top.gcc_exe).is_file())
-        self.assertTrue(Path(top.openocd_exe).is_file())
-        if Path(r"E:\Tools\hpm_sdk_env\hpm_sdk").is_dir():
-            self.assertIn("hpm_sdk_env", top.root_dir.lower())
-            self.assertTrue(top.version.startswith("1.13"))
-
-        with tempfile.TemporaryDirectory() as td:
-            tmp = Path(td)
-            proj = tmp / "hpm_demo"
-            proj.mkdir()
-            mgr = BackupManager(tmp / "backups")
-            files = generate_hpm_vscode_project_config(
-                project_dir=proj,
-                sdk=top,
-                chip_key="HPM6750 (单核 / EVK2)",
-                probe_label="CMSIS-DAP / DAPLink",
-                backup_mgr=mgr,
-            )
-            ws = json.loads(Path(files["settings"]).read_text(encoding="utf-8"))
-            self.assertEqual(ws["cmake.configureSettings"]["BOARD"], "hpm6750evk2")
-            self.assertIn("riscv32-unknown-elf-gcc", " ".join(ws["clangd.arguments"]))
-            self.assertIn("--target=riscv32-unknown-elf", Path(files["clangd"]).read_text(encoding="utf-8"))
-            launch_obj = json.loads(Path(files["launch"]).read_text(encoding="utf-8"))
-            self.assertEqual(launch_obj["configurations"][0]["type"], "gdbtarget")
-
-    def test_ses_emproject_parse_and_plan1_generation(self) -> None:
-        sample_emp = Path(r"E:\W.PIE-project\RM\rm2027---sentry\rm2025_hpm\core0.emProject")
-        if not sample_emp.is_file():
-            self.skipTest("样本 SES 工程 core0.emProject 不存在")
-
-        info = parse_emproject(sample_emp)
-        self.assertEqual(info.project_name, "core0")
-        self.assertTrue(info.is_andes)
-        self.assertGreater(len(info.source_files), 50)
-        self.assertGreater(len(info.include_dirs), 20)
-        self.assertIn("CONFIG_FREERTOS=1", info.defines)
-
-        # 在临时目录隔离测试方案 1 生成，不触碰真实工程
-        with tempfile.TemporaryDirectory() as td:
-            tmp = Path(td)
-            fake_proj = tmp / "fake_ses"
-            fake_proj.mkdir()
-            (fake_proj / "main.c").write_text("int main(void){return 0;}\n", encoding="utf-8")
-            (fake_proj / "inc").mkdir()
-            emp_file = fake_proj / "demo.emProject"
-            emp_file.write_text(
-                '<!DOCTYPE CrossStudio_Project_File>\n'
-                '<solution Name="demo" version="2">\n'
-                '  <configuration Name="Common" c_preprocessor_definitions="FLASH_XIP=1;TEST_MACRO=2;" />\n'
-                '  <project Name="demo">\n'
-                '    <configuration Name="Common" c_user_include_directories="inc" target_device_name="HPM6750xVMx" />\n'
-                '    <folder Name="src"><file file_name="main.c" /></folder>\n'
-                '  </project>\n'
-                '</solution>\n',
-                encoding="utf-8",
-            )
-            mgr = BackupManager(tmp / "backups")
-            res = generate_ses_clangd_and_compile_commands(emp_file, ensure_gitignore=True, backup_mgr=mgr)
-            cc = json.loads(Path(res["compile_commands"]).read_text(encoding="utf-8"))
-            self.assertEqual(len(cc), 1)
-            self.assertIn("-D__SES_RISCV", cc[0]["arguments"])
-            self.assertIn("-DFLASH_XIP=1", cc[0]["arguments"])
-            self.assertIn("CompilationDatabase: .", Path(res["clangd"]).read_text(encoding="utf-8"))
-            self.assertIn("compile_commands.json", (fake_proj / ".gitignore").read_text(encoding="utf-8"))
-
-            tl = generate_ses_vscode_tasks_and_launch(emp_file, backup_mgr=mgr)
-            tasks_obj = json.loads(Path(tl["tasks"]).read_text(encoding="utf-8"))
-            self.assertFalse(tasks_obj["tasks"][0]["presentation"]["echo"])
-            self.assertNotIn("|", tasks_obj["tasks"][0]["command"])
-            launch_obj = json.loads(Path(tl["launch"]).read_text(encoding="utf-8"))
-            self.assertEqual(launch_obj["configurations"][0]["type"], "gdbtarget")
-
-    def test_monorepo_merge_and_portable_config(self) -> None:
-        """测试 P0-1/P0-2：多板 Monorepo 追加合并、数组 sourceDirectory、零盘符硬编码及隐藏 CMake 底栏运行按钮。"""
-        with tempfile.TemporaryDirectory() as td:
-            tmp = Path(td)
-            mono = tmp / "sentry_mono"
-            board_f4 = mono / "board_f4"
-            board_h7 = mono / "board_h7"
-            board_hpm = mono / "board_hpm"
-            for d in (board_f4, board_h7, board_hpm):
-                d.mkdir(parents=True)
-            (board_hpm / "main.c").write_text("int main(void){return 0;}\n", encoding="utf-8")
-            emp = board_hpm / "core0.emProject"
-            emp.write_text(
-                '<solution Name="core0"><project Name="core0">'
-                '<folder Name="src"><file file_name="main.c" /></folder>'
-                '</project></solution>',
-                encoding="utf-8",
-            )
-            mgr = BackupManager(tmp / "backups")
-
-            # 1. 第 1 块 STM32 (F4) 写入总仓（团队共享模式）
-            s1 = generate_stm32_workspace_settings(
-                project_dir=board_f4,
-                openocd_path=r"E:\Tools\openocd\bin\openocd.exe",
-                workspace_root=mono,
-                portable_mode=True,
-                backup_mgr=mgr,
-            )
-            t1, l1 = generate_vscode_tasks_and_launch(
-                project_dir=board_f4,
-                project_name="board_f4",
-                openocd_path=r"E:\Tools\openocd\bin\openocd.exe",
-                target_cfg="target/stm32f4x.cfg",
-                svd_path=r"C:\Users\1\STM32F407.svd",
-                workspace_root=mono,
-                portable_mode=True,
-                backup_mgr=mgr,
-            )
-            # 2. 第 2 块 STM32 (H7) 追加到同一总仓
-            generate_stm32_workspace_settings(
-                project_dir=board_h7,
-                workspace_root=mono,
-                portable_mode=True,
-                backup_mgr=mgr,
-            )
-            generate_vscode_tasks_and_launch(
-                project_dir=board_h7,
-                project_name="board_h7",
-                openocd_path=r"E:\Tools\openocd\bin\openocd.exe",
-                target_cfg="target/stm32h7x.cfg",
-                workspace_root=mono,
-                portable_mode=True,
-                backup_mgr=mgr,
-            )
-            # 3. 第 3 块 HPM SES 追加到同一总仓
-            generate_ses_vscode_tasks_and_launch(
-                emproject_path=emp,
-                workspace_dir=mono,
-                portable_mode=True,
-                backup_mgr=mgr,
-            )
-
-            # 校验零盘符硬编码
-            for p in (s1, t1, l1):
-                txt = p.read_text(encoding="utf-8")
-                self.assertEqual(re.findall(r"[A-Za-z]:[/\\]", txt), [], f"{p.name} 含硬编码盘符")
-
-            ws = json.loads(s1.read_text(encoding="utf-8"))
-            self.assertEqual(
-                ws["cmake.sourceDirectory"],
-                ["${workspaceFolder}/board_f4", "${workspaceFolder}/board_h7"],
-            )
-            self.assertEqual(ws["cmake.statusbar.advanced"]["launch"]["visibility"], "hidden")
-
-            tasks_list = json.loads(t1.read_text(encoding="utf-8"))["tasks"]
-            labels = [t["label"] for t in tasks_list]
-            self.assertIn("board_f4: Build Debug", labels)
-            self.assertIn("board_h7: Build Debug", labels)
-            self.assertIn("HPM: Build core0 (Debug)", labels)
-            # 多板 build 组不强抢 isDefault
-            build_tasks = [t for t in tasks_list if t.get("group") == "build" or isinstance(t.get("group"), dict)]
-            self.assertEqual(len(build_tasks), 3)
-            self.assertTrue(all(t["group"] == "build" for t in build_tasks))
-
-            launch_names = [c["name"] for c in json.loads(l1.read_text(encoding="utf-8"))["configurations"]]
-            self.assertTrue(any("board_f4" in n for n in launch_names))
-            self.assertTrue(any("board_h7" in n for n in launch_names))
-            self.assertTrue(any("core0" in n for n in launch_names))
-
-            # 校验全局 settings.json 补丁去掉了 --compile-commands-dir 且包含隐藏底栏运行按钮与 embedded.* 变量
-            user_settings = tmp / "user_settings.json"
-            user_settings.write_text('{"claudeCode.selectedModel": "keep-me"}\n', encoding="utf-8")
-            apply_vscode_settings(
-                user_settings,
+            snap_id, keys, kept = apply_vscode_settings(
+                sfile,
                 SettingsOptions(),
-                ToolchainPathHints(
-                    clangd_path=r"C:\clangd.exe",
-                    openocd_path=r"E:\Tools\openocd\bin\openocd.exe",
-                    segger_embuild_path=r"E:\SEGGER\bin\emBuild.exe",
-                    riscv_gdb_path=r"E:\Tools\hpm_sdk_env\gdb.exe",
-                    default_svd_path=r"E:\Tools\svd\STM32F407.svd",
-                ),
+                ToolchainPathHints(clangd_path=r"X:\t\clangd.exe", ninja_path=r"X:\t\ninja.exe", openocd_path=r"X:\t\openocd.exe"),
                 mgr,
             )
-            u_obj = read_jsonc_file(user_settings)
-            self.assertEqual(u_obj["claudeCode.selectedModel"], "keep-me")
-            self.assertFalse(any(a.startswith("--compile-commands-dir") for a in u_obj["clangd.arguments"]))
-            self.assertEqual(u_obj["cmake.statusbar.advanced"]["launch"]["visibility"], "hidden")
-            self.assertEqual(u_obj["embedded.seggerEmBuildPath"], "E:/SEGGER/bin/emBuild.exe")
+            self.assertTrue(kept)
+            self.assertIn("clangd.path", keys)
+            text = sfile.read_text(encoding="utf-8")
+            self.assertIn("// 保留注释", text)
+            after = parse_jsonc(text)
+            self.assertEqual(after["claudeCode.secretToken"], "MUST_NOT_BE_LOST")
+            self.assertEqual(after["cmake.configureSettings"], {"EXISTING_VAR": "1", "CMAKE_MAKE_PROGRAM": "X:/t/ninja.exe"})
+            self.assertFalse(any("**/*gcc*" == a.split("=", 1)[-1] for a in after["clangd.arguments"]))
 
-    def test_keil_gcc_compat_scan_and_cmsis_dsp_build(self) -> None:
-        """测试 P0-3：Keil->GCC 兼容性扫描与本地 CMSIS-DSP 静态库自动编译链接。"""
-        with tempfile.TemporaryDirectory() as td:
-            proj = Path(td) / "demo_keil_proj"
-            (proj / "bsp").mkdir(parents=True)
-            (proj / "bsp" / "struct_typedef.h").write_text(
-                "typedef signed int int32_t;\ntypedef __packed struct { int a; } pkg_t;\n",
-                encoding="utf-8",
-            )
-            (proj / "bsp" / "algo.c").write_text(
-                '#include "arm_math.h"\nfloat f(float x){ return arm_sin_f32(x); }\n',
-                encoding="utf-8",
-            )
-            (proj / "CMakeLists.txt").write_text(
-                "cmake_minimum_required(VERSION 3.22)\n"
-                "set(CMAKE_PROJECT_NAME demo_keil)\n"
-                "add_executable(${CMAKE_PROJECT_NAME})\n"
-                "target_link_libraries(${CMAKE_PROJECT_NAME} stm32cubemx)\n",
-                encoding="utf-8",
-            )
+            msg = mgr.restore_snapshot(snap_id)
+            self.assertIn("已还原文件", msg)
+            self.assertEqual(sfile.read_text(encoding="utf-8"), original)
+            # 还原前自动为当前状态拍了快照，可以撤销还原
+            self.assertTrue(any(s.tag == "pre_restore_vscode_settings" for s in mgr.list_snapshots()))
 
-            rep = scan_keil_gcc_compatibility(proj)
-            self.assertTrue(rep.has_manual_stdint)
-            self.assertTrue(rep.has_packed_usage)
-            self.assertTrue(rep.needs_cmsis_dsp)
-            self.assertFalse(rep.has_gcc_dsp_lib)
-            cats = {it.category for it in rep.issues}
-            self.assertEqual(cats, {"stdint_conflict", "keil_keyword", "cmsis_dsp"})
-
-            # 若本机具备 arm-none-eabi-gcc 和 ARM.CMSIS-DSP Pack，则端到端实测编出 .a 并链接
-            gcc_bin = Path(r"C:\ArmGNU\14.3.Rel1\bin")
-            packs_dir = Path(r"C:\Users\1\AppData\Local\Arm\Packs")
-            if (gcc_bin / "arm-none-eabi-gcc.exe").is_file() and (packs_dir / "ARM" / "CMSIS-DSP").is_dir():
-                mgr = BackupManager(Path(td) / "backups")
-                built = build_cmsis_dsp_gcc_static_lib(
-                    project_dir=proj,
-                    arm_gcc_bin_dir=str(gcc_bin),
-                    mcpu="cortex-m4",
-                    packs_dir=str(packs_dir),
-                    link_to_cmake=True,
-                    backup_mgr=mgr,
-                )
-                self.assertTrue(Path(str(built["lib_path"])).is_file())
-                self.assertGreater(int(built["size_bytes"]), 10000)
-                self.assertTrue(built["cmake_linked"])
-                self.assertIn("libarm_cortexM4lf_math_gcc.a", (proj / "CMakeLists.txt").read_text(encoding="utf-8"))
-                # 重新体检：已链接 DSP 库不再报缺库
-                rep2 = scan_keil_gcc_compatibility(proj)
-                self.assertTrue(rep2.has_gcc_dsp_lib)
-
-    def test_shared_lib_clangd_and_project_verify(self) -> None:
-        """测试 P1-6 共享库上下文切换 + P1-4 只读试编与 clangd 验收。"""
-        with tempfile.TemporaryDirectory() as td:
-            tmp = Path(td)
-            lib_dir = tmp / "robofusionlib"
-            c_db = tmp / "rm2025_c_board" / "build" / "Debug"
-            h_db = tmp / "rm2025_hpm"
-            for d in (lib_dir, c_db, h_db):
-                d.mkdir(parents=True)
-            mgr = BackupManager(tmp / "backups")
-
-            r1 = configure_shared_lib_clangd(lib_dir, c_db, arch="arm", backup_mgr=mgr)
-            self.assertEqual(r1["compilation_database"], "../rm2025_c_board/build/Debug")
-            self.assertEqual(read_shared_lib_clangd_target(lib_dir), "../rm2025_c_board/build/Debug")
-
-            r2 = configure_shared_lib_clangd(lib_dir, h_db, arch="riscv", backup_mgr=mgr)
-            self.assertEqual(r2["compilation_database"], "../rm2025_hpm")
-            self.assertEqual(read_shared_lib_clangd_target(lib_dir), "../rm2025_hpm")
-
-        # 严格在临时目录内测试 verify_project_build_and_clangd（绝不对真实工程目录执行 cmake --build）
-        with tempfile.TemporaryDirectory() as td:
-            empty_proj = Path(td) / "empty_proj"
-            empty_proj.mkdir()
-            vres = verify_project_build_and_clangd(project_dir=empty_proj)
-            self.assertFalse(vres.ok)
-            self.assertEqual(vres.build_mode, "none")
-
-    def test_audit_regression_fixes_p0_and_p1(self) -> None:
-        """集中回归测试独立审计定位的全部 P0/P1/P2 边界缺陷。"""
+    def test_restore_of_created_file_deletes_with_pre_snapshot(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             mgr = BackupManager(tmp / "backups")
-
-            # 1. P0-2: 纯注释 keybindings.json 必须返回 [] 并成功绑定 F7/F8
-            kb = tmp / "keybindings.json"
-            kb.write_text("// Place your key bindings in this file\n/* comment */\n", encoding="utf-8")
-            self.assertEqual(read_jsonc_file(kb, default=[]), [])
-            _, applied, conflicts = apply_keil_keybindings(kb, "cmsis-dap", mgr)
-            self.assertEqual(len(applied), 2)
-            self.assertEqual(conflicts, [])
-
-            # 2. P0-3: CMakeLists 注释含 )、生成器表达式与单行多文件名不得破坏语法
-            cm = tmp / "CMakeLists.txt"
-            cm.write_text(
-                "cmake_minimum_required(VERSION 3.22)\n"
-                "set(CMAKE_PROJECT_NAME demo)\n"
-                "add_executable(${CMAKE_PROJECT_NAME})\n"
-                "target_sources(${CMAKE_PROJECT_NAME} PRIVATE\n"
-                "    # user sources (keep paren)\n"
-                "    User/a.c User/b.c\n"
-                "    $<$<CONFIG:Debug>:User/dbg.c>\n"
-                ")\n",
-                encoding="utf-8",
-            )
-            inj = inject_cmake_lists(cm, ["User/a.c", "User/c.c"], [], backup_mgr=mgr)
-            self.assertEqual(inj["added_sources"], ["User/c.c"])
-            cm_txt = cm.read_text(encoding="utf-8")
-            self.assertEqual(cm_txt.count("User/a.c"), 1)
-            self.assertIn("# user sources (keep paren)\n", cm_txt)
-            self.assertIn("User/c.c\n)", cm_txt)
-
-            # 3. P0-5 + P1-2 + P1-4: HPM SES 团队模式不泄漏盘符 + 合并保留 compounds/inputs + 展开 $(ProjectDir) & C++ 区分
-            mono = tmp / "mono"
-            ses_proj = mono / "hpm_sub"
-            (ses_proj / "inc").mkdir(parents=True)
-            (ses_proj / "main.c").write_text("int main(void){return 0;}\n", encoding="utf-8")
-            (ses_proj / "algo.cpp").write_text("int foo(){return 1;}\n", encoding="utf-8")
-            (ses_proj / "ignored.c").write_text("int bad(){return 0;}\n", encoding="utf-8")
-            emp = ses_proj / "core0.emProject"
-            emp.write_text(
-                '<solution Name="core0"><project Name="core0">'
-                '<configuration Name="Common" c_user_include_directories="$(ProjectDir)/inc" />'
-                '<folder Name="src">'
-                '  <file file_name="$(ProjectDir)/main.c" />'
-                '  <file file_name="algo.cpp" />'
-                '  <file file_name="ignored.c"><configuration Name="Common" build_exclude_from_build="Yes" /></file>'
-                '</folder>'
-                '</project></solution>',
-                encoding="utf-8",
-            )
-            cc_res = generate_ses_clangd_and_compile_commands(emp, ensure_gitignore=True, backup_mgr=mgr)
-            cc_entries = json.loads(Path(str(cc_res["compile_commands"])).read_text(encoding="utf-8"))
-            self.assertEqual(len(cc_entries), 2)
-            by_name = {Path(e["file"]).name: e["arguments"] for e in cc_entries}
-            self.assertNotIn("ignored.c", by_name)
-            self.assertEqual(by_name["main.c"][0], "riscv32-unknown-elf-gcc")
-            self.assertIn("-std=gnu99", by_name["main.c"])
-            self.assertEqual(by_name["algo.cpp"][0], "riscv32-unknown-elf-g++")
-            self.assertIn("-std=gnu++17", by_name["algo.cpp"])
-
-            # 预先写入带 compounds 的 launch.json，检验合并保留
-            (mono / ".vscode").mkdir(parents=True)
-            (mono / ".vscode" / "launch.json").write_text(
-                json.dumps({"version": "0.2.0", "configurations": [], "compounds": [{"name": "Dual", "configurations": []}]}),
-                encoding="utf-8",
-            )
-            fake_sdk = HpmSdkInstallation(
-                root_dir=r"E:\Tools\hpm_sdk_env",
-                hpm_sdk_base=r"E:\Tools\hpm_sdk_env\hpm_sdk",
-                version="1.13.0",
-                toolchain_dir=r"E:\Tools\hpm_sdk_env\toolchains",
-                gcc_exe=r"E:\Tools\hpm_sdk_env\toolchains\gcc.exe",
-                gdb_exe=r"E:\Tools\hpm_sdk_env\toolchains\gdb.exe",
-                nm_exe=r"E:\Tools\hpm_sdk_env\toolchains\nm.exe",
-                size_exe=r"E:\Tools\hpm_sdk_env\toolchains\size.exe",
-                openocd_exe=r"E:\Tools\hpm_sdk_env\tools\openocd\openocd.exe",
-                openocd_scripts_dir=r"E:\Tools\hpm_sdk_env\hpm_sdk\boards\openocd",
-                ninja_exe=r"E:\Tools\hpm_sdk_env\tools\ninja\ninja.exe",
-            )
-            tl = generate_ses_vscode_tasks_and_launch(
-                emproject_path=emp,
-                sdk=fake_sdk,
-                workspace_dir=mono,
-                portable_mode=True,
-                backup_mgr=mgr,
-            )
-            self.assertEqual(re.findall(r"[A-Za-z]:[/\\]", Path(tl["tasks"]).read_text(encoding="utf-8")), [])
-            launch_txt = Path(tl["launch"]).read_text(encoding="utf-8")
-            self.assertEqual(re.findall(r"[A-Za-z]:[/\\]", launch_txt), [])
-            self.assertIn("compounds", json.loads(launch_txt))
-
-            # 4. P1-1 + P2-5: 新建文件记录 existed=False 可回滚删除 + 同毫秒不覆盖 + 路径穿越拦截
-            fresh_proj = tmp / "fresh"
-            fresh_proj.mkdir()
-            clangd_new = generate_clangd_for_cmake(fresh_proj, backup_mgr=mgr)
-            self.assertTrue(clangd_new.is_file())
-            snaps = [s for s in mgr.list_snapshots() if s.tag == "clangd_cmake"]
-            self.assertEqual(len(snaps), 1)
-            self.assertFalse(snaps[0].existed)
-            mgr.restore_snapshot(snaps[0].snapshot_id)
-            self.assertFalse(clangd_new.exists())
+            proj = tmp / "p"
+            proj.mkdir()
+            clangd = generate_clangd_for_cmake(proj, backup_mgr=mgr)
+            snap = next(s for s in mgr.list_snapshots() if s.tag == "clangd_cmake")
+            self.assertFalse(snap.existed)
+            self.assertEqual(mgr.describe_restore(snap.snapshot_id).action, "delete")
+            clangd.write_text("user edit\n", encoding="utf-8")
+            mgr.restore_snapshot(snap.snapshot_id)
+            self.assertFalse(clangd.exists())
+            pre = next(s for s in mgr.list_snapshots() if s.tag == "pre_restore_clangd_cmake")
+            mgr.restore_snapshot(pre.snapshot_id)
+            self.assertEqual(clangd.read_text(encoding="utf-8"), "user edit\n")
             with self.assertRaises(ValueError):
                 mgr.restore_snapshot("../outside")
 
-            # 5. P0-7: __packed 体检不得建议定义为空宏 __packed=
-            p_proj = tmp / "packed_proj"
-            p_proj.mkdir()
-            (p_proj / "frame.h").write_text("typedef __packed struct { int x; } f_t;\n", encoding="utf-8")
-            crep = scan_keil_gcc_compatibility(p_proj)
-            kw_issues = [i for i in crep.issues if i.category == "keil_keyword"]
-            self.assertTrue(kw_issues)
-            self.assertIn("__PACKED_STRUCT", kw_issues[0].suggestion)
+    def test_legacy_backup_root_is_listed_and_restorable(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            target = tmp / "f.txt"
+            target.write_text("old", encoding="utf-8")
+            legacy = BackupManager(tmp / "legacy")
+            snap = legacy.backup_file(target, tag="t")
+            target.write_text("new", encoding="utf-8")
+            mgr = BackupManager(tmp / "new", legacy_roots=[tmp / "legacy"])
+            self.assertIn(snap.snapshot_id, [s.snapshot_id for s in mgr.list_snapshots()])
+            mgr.restore_snapshot(snap.snapshot_id)
+            self.assertEqual(target.read_text(encoding="utf-8"), "old")
 
-            # 6. P1-6: User PATH 超 1950 字符拦截
-            long_path = ";".join(f"C:\\ToolDir_{i:03d}\\bin" for i in range(130))
+    def test_user_path_prepend_keeps_expand_type_and_rollback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mgr = BackupManager(Path(td) / "backups")
+            reg = {"value": r"%USERPROFILE%\AppData\Local\Microsoft\WindowsApps;C:\Existing\bin", "type": REG_EXPAND_SZ}
+            writes = []
+
+            def writer(v: str, t: int) -> None:
+                writes.append(t)
+                reg.update(value=v, type=t)
+
+            snap_id, new_val = prepend_dirs_to_user_path(
+                [r"D:\Tools\openocd\bin", r"C:\Existing\bin"], mgr, current_path_reader=lambda: (reg["value"], reg["type"]), user_path_writer=writer
+            )
+            self.assertTrue(new_val.startswith("D:\\Tools\\openocd\\bin;"))
+            self.assertIn(r"%USERPROFILE%\AppData\Local\Microsoft\WindowsApps", new_val)
+            self.assertEqual(len(new_val.split(";")), 3)
+            self.assertEqual(writes[-1], REG_EXPAND_SZ)
+
+            mgr.restore_snapshot(snap_id, user_path_writer=writer, user_path_reader=lambda: (reg["value"], reg["type"]))
+            self.assertEqual(reg["value"], r"%USERPROFILE%\AppData\Local\Microsoft\WindowsApps;C:\Existing\bin")
+            self.assertEqual(reg["type"], REG_EXPAND_SZ)
+            self.assertTrue(any(s.tag == "pre_restore_user_path" for s in mgr.list_snapshots()))
+
+    def test_user_path_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mgr = BackupManager(Path(td) / "backups")
+            long_path = ";".join(f"C:\\ToolDir_{i:03d}\\bin" for i in range(USER_PATH_SAFE_LIMIT // 16))
             with self.assertRaises(ValueError):
-                prepend_dirs_to_user_path(
-                    [r"C:\Extra\bin"],
-                    mgr,
-                    current_path_reader=lambda: long_path,
-                    user_path_writer=lambda _v: None,
-                )
+                prepend_dirs_to_user_path([r"C:\Extra\bin"], mgr, current_path_reader=lambda: (long_path, REG_SZ), user_path_writer=lambda v, t: None)
 
-            # 7. P2-3: extensions.json 为空数组 [] 时不误判孤儿目录
-            ext_root = tmp / "exts_empty"
-            (ext_root / "ms-vscode.cmake-tools-1.0.0").mkdir(parents=True)
-            (ext_root / "extensions.json").write_text("[]", encoding="utf-8")
-            self.assertEqual(find_orphan_extension_dirs(ext_root), [])
+            def failing_reader():
+                raise PermissionError("denied")
 
-    def test_newcomer_acceptance_report_generation(self) -> None:
-        """测试 P2-7：战队新人环境一键验收单 Markdown 生成。"""
-        rep = scan_environment()
-        md = generate_newcomer_acceptance_report(
-            env_report=rep,
-            ext_summary={"bundle_installed": 4, "bundle_total": 4, "missing_bundle": [], "conflict_count": 0, "redundant_count": 0, "orphan_count": 0},
-            member_tag="1241002026 赵荣安康",
-        )
-        self.assertIn("STM32 / 嵌入式 VS Code 开发环境验收单", md)
-        self.assertIn("1241002026 赵荣安康", md)
-        self.assertIn("五项就绪总览", md)
-        self.assertIn("核心工具链与 PATH 检测", md)
+            called = []
+            with self.assertRaises(PermissionError):
+                prepend_dirs_to_user_path([r"C:\X"], mgr, current_path_reader=failing_reader, user_path_writer=lambda v, t: called.append(v))
+            self.assertEqual(called, [])
+            self.assertEqual(mgr.list_snapshots(), [])
+
+        self.assertEqual(choose_value_type(r"%A%\b", REG_SZ), REG_EXPAND_SZ)
+        self.assertEqual(choose_value_type(r"C:\b", REG_SZ), REG_SZ)
+        self.assertEqual(build_prepended_user_path(r"C:\a;%X%\b", [r"C:\a\\"]), r"C:\a;%X%\b")
+
+
+# ======================================================================
+class TestDownloader(unittest.TestCase):
+    def test_catalog_has_pinned_hashes(self) -> None:
+        for spec in TOOLCHAIN_CATALOG:
+            self.assertRegex(spec.sha256, r"^[0-9a-f]{64}$", spec.key)
+        self.assertGreaterEqual(len(KEIL_PACK_REPOS), 25)
+        for name, meta in KEIL_PACK_REPOS.items():
+            self.assertRegex(meta.get("fallback_sha256", ""), r"^[0-9a-f]{64}$", name)
+
+    def test_mirrors_only_with_hash(self) -> None:
+        url = "https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-win.zip"
+        self.assertEqual(expand_download_candidates(url, "", expected_sha256=""), [url])
+        no_proxy = expand_download_candidates(url, "", expected_sha256="a" * 64)
+        self.assertTrue(no_proxy[0].startswith("https://gh-proxy.com/"))
+        self.assertEqual(expand_download_candidates(url, "http://127.0.0.1:7890", "a" * 64)[0], url)
+
+    def test_zip_slip_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            z = Path(td) / "evil.zip"
+            with zipfile.ZipFile(z, "w") as zf:
+                zf.writestr("../evil.txt", "x")
+            with self.assertRaises(ValueError):
+                _safe_extract_zip(z, Path(td) / "out")
+            self.assertFalse((Path(td) / "evil.txt").exists())
+
+    def test_failed_install_keeps_old_version(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            old = root / "ninja"
+            old.mkdir()
+            (old / "ninja.exe").write_bytes(b"old")
+            (root / "_downloads").mkdir()
+            bad_zip = root / "_downloads" / "ninja-win.zip"
+            with zipfile.ZipFile(bad_zip, "w") as zf:
+                zf.writestr("README.txt", "no exe here")
+            import hashlib
+
+            sha = hashlib.sha256(bad_zip.read_bytes()).hexdigest()
+            spec = ToolDownloadSpec("ninja", "Ninja", "t", "https://example.invalid/ninja-win.zip", "ninja", "ninja.exe", sha256=sha)
+            with self.assertRaises(FileNotFoundError):
+                download_and_install_tool(spec, root)
+            self.assertEqual((old / "ninja.exe").read_bytes(), b"old")
+
+    def test_keil_pack_rejected_for_c251(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pack = Path(td) / "dummy.pack"
+            pack.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+            with self.assertRaises(ValueError):
+                install_keil_pack_to_keil(pack, keil_install=KeilInstallation("C251", td, supports_arm_pack=False))
+
+
+# ======================================================================
+class TestVSCodeConfig(unittest.TestCase):
+    def test_keybindings_conflict_protection_and_comment_only_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            mgr = BackupManager(tmp / "backups")
+            kb = tmp / "keybindings.json"
+            kb.write_text('[\n  // 已有自定义 f7\n  {"key": "f7", "command": "my.custom.action"},\n]\n', encoding="utf-8")
+            _, applied, conflicts, kept = apply_keil_keybindings(kb, "cmsis-dap", mgr)
+            self.assertTrue(kept)
+            self.assertEqual(len(conflicts), 1)
+            self.assertEqual(len(applied), 1)
+            self.assertIn("// 已有自定义 f7", kb.read_text(encoding="utf-8"))
+            loaded = read_jsonc_file(kb)
+            self.assertEqual([x for x in loaded if x["key"] == "f7"][0]["command"], "my.custom.action")
+            self.assertEqual([x for x in loaded if x["key"] == "f8"][0]["args"], "Flash (OpenOCD DAP-Link)")
+
+            kb2 = tmp / "kb2.json"
+            kb2.write_text("// Place your key bindings in this file\n", encoding="utf-8")
+            _, applied2, conflicts2, _ = apply_keil_keybindings(kb2, "stlink", mgr)
+            self.assertEqual((len(applied2), conflicts2), (2, []))
+
+    def test_preset_roundtrip_and_missing_tools_root(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "preset.json"
+            export_team_preset(TeamPreset(preset_name="RM-H7", tools_root=r"D:\Tools", proxy_enabled=True, proxy_url="http://127.0.0.1:7890"), dest)
+            loaded = import_team_preset(dest)
+            self.assertEqual((loaded.preset_name, loaded.tools_root, loaded.proxy_enabled), ("RM-H7", r"D:\Tools", True))
+            bare = Path(td) / "bare.json"
+            bare.write_text('{"preset_name": "x"}', encoding="utf-8")
+            self.assertEqual(import_team_preset(bare).tools_root, default_tools_root())
+
+    def test_status_and_preview(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            sfile = tmp / "settings.json"
+            sfile.write_text('{"claudeCode.token": "keep", "files.autoGuessEncoding": false}', encoding="utf-8")
+            hints = ToolchainPathHints(clangd_path=r"X:\clangd.exe")
+            st = inspect_settings_status(sfile, hints)
+            self.assertEqual(st["apply_disable_auto_guess_encoding"][0], "applied")
+            self.assertEqual(st["apply_clangd"][0], "unset")
+            joined = "\n".join(preview_settings_changes(sfile, SettingsOptions(), hints))
+            self.assertIn("[新增] clangd.path", joined)
+            self.assertIn("claudeCode.*", joined)
+            kb = tmp / "kb.json"
+            kb.write_text('[{"key": "f7", "command": "workbench.action.tasks.build"}]', encoding="utf-8")
+            self.assertIn("已生效", inspect_keybindings_status(kb)["f7"])
+
+
+# ======================================================================
+class TestExtensions(unittest.TestCase):
+    def test_orphans_with_profiles_and_recheck_before_delete(self) -> None:
+        self.assertEqual(classify_extension("ms-vscode.cpptools")[0], "conflict")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "exts"
+            root.mkdir()
+            (root / "llvm.clangd-1").mkdir()
+            (root / "profile.only-1").mkdir()
+            orphan = root / "old.orphan-1"
+            orphan.mkdir()
+            (root / "extensions.json").write_text(json.dumps([{"relativeLocation": "llvm.clangd-1"}]), encoding="utf-8")
+            prof = Path(td) / "profile_ext.json"
+            prof.write_text(json.dumps([{"relativeLocation": "profile.only-1"}]), encoding="utf-8")
+
+            found = find_orphan_extension_dirs(root, profile_manifests=[prof])
+            self.assertEqual([o.ext_id for o in found], ["old.orphan-1"])
+            # Profile 清单损坏时拒绝判定
+            bad = Path(td) / "bad.json"
+            bad.write_text("{", encoding="utf-8")
+            self.assertEqual(find_orphan_extension_dirs(root, profile_manifests=[bad]), [])
+            # 空清单保护
+            (Path(td) / "e2").mkdir()
+            (Path(td) / "e2" / "x").mkdir()
+            (Path(td) / "e2" / "extensions.json").write_text("[]", encoding="utf-8")
+            self.assertEqual(find_orphan_extension_dirs(Path(td) / "e2", profile_manifests=[]), [])
+
+            # 扫描后被重新登记的目录不会被删
+            (root / "extensions.json").write_text(json.dumps([{"relativeLocation": "llvm.clangd-1"}, {"relativeLocation": "old.orphan-1"}]), encoding="utf-8")
+            res = clean_orphan_dirs(root, [found[0].location], profile_manifests=[prof])
+            self.assertFalse(res[0][1])
+            self.assertTrue(orphan.exists())
+            (root / "extensions.json").write_text(json.dumps([{"relativeLocation": "llvm.clangd-1"}]), encoding="utf-8")
+            res = clean_orphan_dirs(root, [found[0].location, str(Path(td))], profile_manifests=[prof])
+            self.assertTrue(res[0][1])
+            self.assertFalse(res[1][1])
+            self.assertFalse(orphan.exists())
+
+            summary = compute_extensions_summary([ExtensionItem("llvm-vs-code-extensions.vscode-clangd", "1", "recommended", "")])
+            self.assertEqual(summary["bundle_installed"], 1)
+
+
+# ======================================================================
+class TestCMakeOps(unittest.TestCase):
+    CM = (
+        "cmake_minimum_required(VERSION 3.22)\n"
+        "set(CMAKE_PROJECT_NAME demo)\n"
+        "add_executable(${CMAKE_PROJECT_NAME}\n    Core/Src/main.c   # comment with ) paren\n)\n"
+        "target_sources(${CMAKE_PROJECT_NAME} PRIVATE\n    # user sources (keep paren)\n    User/a.c User/b.c\n    $<$<CONFIG:Debug>:User/dbg.c>\n)\n"
+        "#[[ block ) comment ]]\n"
+        "target_link_libraries(${CMAKE_PROJECT_NAME}\n    stm32cubemx\n)\n"
+    )
+
+    def test_inject_dedup_and_keep_comments(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cm = Path(td) / "CMakeLists.txt"
+            cm.write_bytes(self.CM.replace("\n", "\r\n").encode("utf-8"))
+            mgr = BackupManager(Path(td) / "backups")
+            inj = inject_cmake_lists(cm, ["User/a.c", "User/c.c", "My Dir/d.c"], ["User"], ["MY_DEF=1"], backup_mgr=mgr)
+            self.assertEqual(inj["added_sources"], ["User/c.c", "My Dir/d.c"])
+            raw = cm.read_bytes()
+            self.assertIn(b"\r\n", raw)
+            self.assertNotIn(b"\r\r", raw)
+            text = raw.decode("utf-8").replace("\r\n", "\n")
+            self.assertEqual(text.count("User/a.c"), 1)
+            self.assertIn("# comment with ) paren", text)
+            self.assertIn('"My Dir/d.c"', text)
+            parse_cmake_commands(text)
+            again = inject_cmake_lists(cm, ["User/c.c"], ["User"], ["MY_DEF=1"], backup_mgr=mgr)
+            self.assertEqual((again["added_sources"], again["added_includes"], again["added_defines"]), ([], [], []))
+
+    def test_multiline_add_executable_anchor(self) -> None:
+        cm = "set(CMAKE_PROJECT_NAME d)\nadd_executable(${CMAKE_PROJECT_NAME}\n  main.c\n)\n"
+        out, added = inject_items_into_cmake_text(cm, "target_sources", ["User/x.c"])
+        self.assertEqual(added, ["User/x.c"])
+        cmds = parse_cmake_commands(out)
+        self.assertEqual([c.lname for c in cmds], ["set", "add_executable", "target_sources"])
+
+    def test_link_library_idempotent_and_parse_error(self) -> None:
+        out, changed = append_link_library(self.CM, "${CMAKE_CURRENT_SOURCE_DIR}/lib/libx.a")
+        out2, changed2 = append_link_library(out, "${CMAKE_CURRENT_SOURCE_DIR}/lib/libx.a")
+        self.assertTrue(changed)
+        self.assertFalse(changed2)
+        self.assertEqual(out, out2)
+        with self.assertRaises(CMakeParseError):
+            parse_cmake_commands("target_sources(${CMAKE_PROJECT_NAME} PRIVATE a.c\n")
+
+    def test_name_chip_and_sources(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "CMakeLists.txt").write_text("set(CMAKE_PROJECT_NAME  my_proj)\n", encoding="utf-8")
+            (p / "a.ioc").write_text("Mcu.CPN=STM32G431CBU6\n", encoding="utf-8")
+            (p / "User" / "build").mkdir(parents=True)
+            (p / "User" / "x.c").write_text("", encoding="utf-8")
+            (p / "User" / "x.h").write_text("", encoding="utf-8")
+            (p / "User" / "build" / "gen.c").write_text("", encoding="utf-8")
+            self.assertEqual(detect_project_name_and_chip(p), ("my_proj", "STM32G431CBU6"))
+            srcs, incs = scan_user_sources(p)
+            self.assertEqual(srcs, ["User/x.c"])
+            self.assertEqual(incs, ["User"])
+
+    def test_chip_db(self) -> None:
+        self.assertEqual((guess_mcpu("STM32H743VIT6"), guess_openocd_target("STM32H743VIT6")), ("cortex-m7", "target/stm32h7x.cfg"))
+        self.assertEqual(guess_openocd_target("STM32WBA55"), "target/stm32wbax.cfg")
+        self.assertEqual(guess_mcpu("STM32C031"), "cortex-m0plus")
+        self.assertEqual(guess_mcpu("TOTALLY_UNKNOWN"), "")
+        self.assertEqual(profile_from_flags("cortex-m4", "", "soft").lib_suffix, "M4l")
+        self.assertEqual(profile_from_flags("cortex-m7", "fpv5-sp-d16", "hard").lib_suffix, "M7lfsp")
+
+
+# ======================================================================
+class TestWorkspaceGeneration(unittest.TestCase):
+    def test_single_project_merge_keeps_user_tasks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td) / "p"
+            (proj / ".vscode").mkdir(parents=True)
+            (proj / "CMakePresets.json").write_text(json.dumps({"buildPresets": [{"name": "Debug", "configurePreset": "Debug"}]}), encoding="utf-8")
+            (proj / ".vscode" / "tasks.json").write_text(
+                '{\n  // 我的任务\n  "version": "2.0.0",\n  "tasks": [{"label": "my task", "type": "shell", "command": "echo hi", "group": {"kind": "build", "isDefault": true}}]\n}\n',
+                encoding="utf-8",
+            )
+            mgr = BackupManager(Path(td) / "backups")
+            t, l = generate_vscode_tasks_and_launch(proj, "demo", r"X:\o\openocd.exe", "target/stm32f4x.cfg", backup_mgr=mgr)
+            text = t.read_text(encoding="utf-8")
+            self.assertIn("// 我的任务", text)
+            tasks = {x["label"]: x for x in parse_jsonc(text)["tasks"]}
+            self.assertEqual(tasks["my task"]["group"], {"kind": "build", "isDefault": True})
+            self.assertEqual(tasks["CMake: Build Debug"]["group"], "build")
+            self.assertEqual(tasks["CMake: Build Debug"]["options"]["shell"]["executable"], "powershell.exe")
+            self.assertIn("cmake --build --preset Debug", tasks["CMake: Build Debug"]["command"])
+            self.assertNotIn("|", tasks["CMake: Build Debug"]["command"])
+            flash = tasks["Flash (OpenOCD DAP-Link)"]
+            self.assertEqual(flash["type"], "process")
+            self.assertIn("program {build/Debug/demo.elf} verify reset exit", flash["args"])
+            # 再次生成保持幂等
+            generate_vscode_tasks_and_launch(proj, "demo", r"X:\o\openocd.exe", "target/stm32f4x.cfg", backup_mgr=mgr)
+            self.assertEqual(len(parse_jsonc(t.read_text(encoding="utf-8"))["tasks"]), 5)
+            with self.assertRaises(ValueError):
+                generate_vscode_tasks_and_launch(proj, "demo", "", "", backup_mgr=mgr)
+
+    def test_monorepo_merge_and_portable(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            mono = tmp / "mono"
+            f4, h7, hpm = mono / "board_f4", mono / "board_h7", mono / "board_hpm"
+            for d in (f4, h7, hpm):
+                d.mkdir(parents=True)
+            (hpm / "main.c").write_text("int main(void){return 0;}\n", encoding="utf-8")
+            emp = hpm / "core0.emProject"
+            emp.write_text('<solution Name="core0"><project Name="core0"><folder Name="src"><file file_name="main.c" /></folder></project></solution>', encoding="utf-8")
+            (mono / ".vscode").mkdir()
+            (mono / ".vscode" / "launch.json").write_text(json.dumps({"version": "0.2.0", "configurations": [], "compounds": [{"name": "Dual", "configurations": []}]}), encoding="utf-8")
+            mgr = BackupManager(tmp / "backups")
+
+            s1 = generate_stm32_workspace_settings(f4, openocd_path=r"X:\o.exe", workspace_root=mono, portable_mode=True, backup_mgr=mgr)
+            t1, l1 = generate_vscode_tasks_and_launch(f4, "board_f4", r"X:\o.exe", "target/stm32f4x.cfg", svd_path=r"X:\svd\STM32F407.svd", workspace_root=mono, portable_mode=True, backup_mgr=mgr)
+            generate_stm32_workspace_settings(h7, workspace_root=mono, portable_mode=True, backup_mgr=mgr)
+            generate_vscode_tasks_and_launch(h7, "board_h7", r"X:\o.exe", "target/stm32h7x.cfg", workspace_root=mono, portable_mode=True, backup_mgr=mgr)
+            fake_sdk = HpmSdkInstallation(r"X:\sdk", "1.13.0", r"X:\sdk\hpm_sdk", r"X:\sdk\tc", r"X:\g.exe", r"X:\gdb.exe", "", "", r"X:\ocd.exe", r"X:\scripts", r"X:\ninja.exe")
+            generate_ses_vscode_tasks_and_launch(emp, sdk=fake_sdk, workspace_dir=mono, portable_mode=True, backup_mgr=mgr)
+
+            for p in (s1, t1, l1):
+                self.assertEqual(no_drive_letters(p.read_text(encoding="utf-8")), [], p.name)
+            ws = parse_jsonc(s1.read_text(encoding="utf-8"))
+            self.assertEqual(ws["cmake.sourceDirectory"], ["${workspaceFolder}/board_f4", "${workspaceFolder}/board_h7"])
+            tasks = parse_jsonc(t1.read_text(encoding="utf-8"))["tasks"]
+            labels = [t["label"] for t in tasks]
+            for lbl in ("board_f4: Build Debug", "board_h7: Build Debug", "HPM: Build core0 (Debug)"):
+                self.assertIn(lbl, labels)
+            builds = [t for t in tasks if t.get("group") == "build" or isinstance(t.get("group"), dict)]
+            self.assertEqual(len(builds), 3)
+            self.assertTrue(all(t["group"] == "build" for t in builds))
+            launch = parse_jsonc(l1.read_text(encoding="utf-8"))
+            self.assertIn("compounds", launch)
+            self.assertEqual(launch["configurations"][0]["svdFile"], "${config:embedded.svdDir}/STM32F407.svd")
+
+    def test_project_outside_monorepo_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            a, b = Path(td) / "a", Path(td) / "b"
+            a.mkdir()
+            b.mkdir()
+            with self.assertRaises(ValueError):
+                resolve_layout(a, b)
+
+    def test_hpm_cmake_generator_portable_and_merge(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td) / "hpm"
+            (proj / ".vscode").mkdir(parents=True)
+            (proj / ".vscode" / "tasks.json").write_text(json.dumps({"version": "2.0.0", "tasks": [{"label": "keep me", "type": "shell", "command": "x"}]}), encoding="utf-8")
+            sdk = HpmSdkInstallation(r"X:\sdk", "1.13.0", r"X:\sdk\hpm_sdk", r"X:\sdk\tc", r"X:\g.exe", r"X:\gdb.exe", "", "", r"X:\ocd.exe", r"X:\scripts", r"X:\ninja.exe")
+            mgr = BackupManager(Path(td) / "backups")
+            files = generate_hpm_vscode_project_config(proj, sdk, "HPM6750 (单核 / EVK2)", portable_mode=True, backup_mgr=mgr)
+            for key in ("settings", "tasks", "launch", "clangd"):
+                self.assertEqual(no_drive_letters(Path(files[key]).read_text(encoding="utf-8")), [], key)
+            tasks = parse_jsonc(Path(files["tasks"]).read_text(encoding="utf-8"))["tasks"]
+            self.assertIn("keep me", [t["label"] for t in tasks])
+            self.assertEqual(parse_jsonc(Path(files["launch"]).read_text(encoding="utf-8"))["configurations"][0]["type"], "gdbtarget")
+            self.assertIn("--target=riscv32-unknown-elf", Path(files["clangd"]).read_text(encoding="utf-8"))
+
+    def test_quoting_helpers(self) -> None:
+        self.assertEqual(ps_quote("C:/My Dir/it's.exe"), "'C:/My Dir/it''s.exe'")
+        self.assertEqual(tcl_brace("C:/a b/c.elf"), "{C:/a b/c.elf}")
+        with self.assertRaises(ValueError):
+            tcl_brace("bad{name}")
+        cmd = build_openocd_command(r"X:\o.exe", "mass_erase", "interface/cmsis-dap.cfg", "target/stm32h7x.cfg")
+        self.assertIn("flash list", cmd[-1])
+
+    def test_shared_lib_clangd(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            lib, db = tmp / "lib", tmp / "board" / "build" / "Debug"
+            lib.mkdir()
+            db.mkdir(parents=True)
+            mgr = BackupManager(tmp / "backups")
+            with self.assertRaises(FileNotFoundError):
+                configure_shared_lib_clangd(lib, db, backup_mgr=mgr)
+            (db / "compile_commands.json").write_text("[]", encoding="utf-8")
+            r = configure_shared_lib_clangd(lib, db, arch="arm", backup_mgr=mgr)
+            self.assertEqual(r["compilation_database"], "../board/build/Debug")
+            self.assertEqual(read_shared_lib_clangd_target(lib), "../board/build/Debug")
+
+
+# ======================================================================
+class TestSesParsing(unittest.TestCase):
+    def test_macros_exclusions_cpp_and_unresolved(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td) / "ses"
+            (proj / "inc").mkdir(parents=True)
+            (proj / "lib").mkdir()
+            for f in ("main.c", "algo.cpp", "ignored.c"):
+                (proj / f).write_text("int x;\n", encoding="utf-8")
+            (proj / "lib" / "l.c").write_text("int y;\n", encoding="utf-8")
+            emp = proj / "core0.emProject"
+            emp.write_text(
+                '<solution Name="core0"><configuration Name="Common" c_preprocessor_definitions="A=1;B=&quot;x y&quot;" />'
+                '<project Name="core0">'
+                '<configuration Name="Common" macros="LibDir=lib" c_user_include_directories="$(ProjectDir)/inc;$(Unknown)/x" />'
+                '<folder Name="src">'
+                '<file file_name="$(ProjectDir)/main.c" /><file file_name="algo.cpp" /><file file_name="$(LibDir)/l.c" />'
+                '<file file_name="ignored.c"><configuration Name="Common" build_exclude_from_build="Yes" /></file>'
+                "</folder></project></solution>",
+                encoding="utf-8",
+            )
+            info = parse_emproject(emp)
+            names = sorted(Path(s).name for s in info.source_files)
+            self.assertEqual(names, ["algo.cpp", "l.c", "main.c"])
+            self.assertIn('B="x y"', info.defines)
+            self.assertTrue(any("Unknown" in u for u in info.unresolved_entries))
+
+            mgr = BackupManager(Path(td) / "backups")
+            res = generate_ses_clangd_and_compile_commands(emp, ensure_gitignore=True, backup_mgr=mgr)
+            cc = json.loads(Path(str(res["compile_commands"])).read_text(encoding="utf-8"))
+            by = {Path(e["file"]).name: e["arguments"] for e in cc}
+            self.assertEqual(by["algo.cpp"][0], "riscv32-unknown-elf-g++")
+            self.assertIn("-std=gnu99", by["main.c"])
+            self.assertIn("compile_commands.json", (proj / ".gitignore").read_text(encoding="utf-8"))
+            tl = generate_ses_vscode_tasks_and_launch(emp, backup_mgr=mgr)
+            task = parse_jsonc(Path(tl["tasks"]).read_text(encoding="utf-8"))["tasks"][0]
+            self.assertEqual(task["options"]["shell"]["executable"], "powershell.exe")
+            self.assertIn("'core0.emProject'", task["command"])
+
+
+# ======================================================================
+class TestKeilAndElf(unittest.TestCase):
+    def test_compat_scan_ignores_comments(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td)
+            (proj / "bsp").mkdir()
+            (proj / "bsp" / "types.h").write_text(
+                "/* typedef unsigned int uint32_t; __packed */\n// __packed comment\ntypedef int int32_t;\ntypedef __packed struct { int a; } p_t;\n",
+                encoding="utf-8",
+            )
+            (proj / "bsp" / "algo.c").write_text('#include "arm_math.h"\n', encoding="utf-8")
+            rep = scan_keil_gcc_compatibility(proj)
+            std = [i for i in rep.issues if i.category == "stdint_conflict"]
+            kw = [i for i in rep.issues if i.category == "keil_keyword"]
+            self.assertEqual([i.line_no for i in std], [3])
+            self.assertEqual([i.line_no for i in kw], [4])
+            self.assertTrue(rep.needs_cmsis_dsp)
+            self.assertIn("__PACKED_STRUCT", kw[0].suggestion)
+        self.assertEqual(strip_c_comments('a /* x\ny */ b "// s" // c\n'), 'a \n b "// s" \n')
+
+    def test_elf_header_and_binutils_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            riscv = Path(td) / "r.elf"
+            riscv.write_bytes(b"\x7fELF\x01\x01\x01" + b"\x00" * 11 + b"\xf3\x00" + b"\x00" * 40)
+            big = Path(td) / "b.elf"
+            big.write_bytes(b"\x7fELF\x01\x02\x01" + b"\x00" * 11 + b"\x00\x28" + b"\x00" * 40)
+            self.assertEqual(read_elf_header(riscv).arch, "RISC-V")
+            self.assertEqual(read_elf_header(big).arch, "ARM")
+            with mock.patch("shutil.which", return_value=None):
+                with self.assertRaises(FileNotFoundError):
+                    resolve_binutils_for_elf(riscv, [], [])
+            bad = Path(td) / "x.elf"
+            bad.write_bytes(b"MZ")
+            with self.assertRaises(ValueError):
+                read_elf_header(bad)
+
+    def test_linker_script_comments_and_flash_ld_choice(self) -> None:
+        ld = """/* .ram_d2 : { } >RAM_D2  (comment only) */
+MEMORY
+{
+  DTCMRAM (xrw) : ORIGIN = 0x20000000, LENGTH = 128K
+  RAM_D2 (xrw)  : ORIGIN = 0x30000000, LENGTH = 256K - 32K
+  FLASH (rx)    : ORIGIN = 0x08000000, LENGTH = 2048K
+}
+SECTIONS
+{
+  .text : { *(.text*) } >FLASH
+  /DISCARD/ : { libc.a ( * ) }
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "STM32H743XX_RAM.ld").write_text(ld, encoding="utf-8")
+            f = p / "STM32H743XX_FLASH.ld"
+            f.write_text(ld, encoding="utf-8")
+            self.assertEqual(pick_linker_script(p), f)
+            chk = inspect_h7_linker_script(f)
+            self.assertTrue(chk.is_h7 and chk.has_ram_d2_memory)
+            self.assertFalse(chk.has_ram_d2_section)
+            self.assertIn(("RAM_D2", 0x30000000, 224 * 1024), parse_ld_memory_regions(f))
+            ok, _ = patch_h7_linker_script(f, backup_mgr=BackupManager(p / "b"))
+            self.assertTrue(ok)
+            text = f.read_text(encoding="utf-8")
+            self.assertLess(text.index(".ram_d2 (NOLOAD)"), text.index("/DISCARD/"))
+            self.assertFalse(patch_h7_linker_script(f)[0])
+
+    def test_flash_op_bad_paths(self) -> None:
+        self.assertFalse(run_openocd_firmware_op(r"Z:\nonexistent\openocd.exe", "chip_info", "interface/cmsis-dap.cfg", "target/stm32h7x.cfg").ok)
+        with tempfile.TemporaryDirectory() as td:
+            fake = Path(td) / "openocd.exe"
+            fake.write_bytes(b"MZ")
+            res = run_openocd_firmware_op(str(fake), "flash", "i.cfg", "t.cfg", firmware_path=str(Path(td) / "missing.bin"))
+            self.assertFalse(res.ok)
+            self.assertIn("未找到固件文件", res.summary)
+
+    def test_cancel_kills_child_process(self) -> None:
+        tok = CancelToken()
+        import threading
+
+        threading.Timer(0.5, tok.cancel).start()
+        with self.assertRaises(TaskCancelled):
+            run_process(["powershell", "-NoProfile", "-Command", "Start-Sleep -Seconds 30"], timeout=60, cancel=tok)
+
+    def test_verify_empty_project(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            res = verify_project_build_and_clangd(Path(td))
+            self.assertFalse(res.ok)
+            self.assertEqual(res.build_mode, "none")
+
+
+# ======================================================================
+class TestLocalToolchain(unittest.TestCase):
+    """依赖本机 Arm GCC / CMSIS-DSP Pack 的端到端测试（缺失时显示为 skipped）。"""
+
+    def test_cmsis_dsp_group_build_links_fft(self) -> None:
+        gcc_bin, packs = find_arm_gcc_bin(), find_packs_dir()
+        if gcc_bin is None:
+            self.skipTest("未找到 arm-none-eabi-gcc（设置 TOOLBOX_ARM_GCC_BIN）")
+        if packs is None:
+            self.skipTest("未找到 ARM.CMSIS-DSP Pack（设置 TOOLBOX_PACKS_DIR）")
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td) / "p"
+            proj.mkdir()
+            (proj / "CMakeLists.txt").write_text("set(CMAKE_PROJECT_NAME d)\nadd_executable(${CMAKE_PROJECT_NAME})\ntarget_link_libraries(${CMAKE_PROJECT_NAME} stm32cubemx)\n", encoding="utf-8")
+            (proj / "cmake").mkdir()
+            (proj / "cmake" / "gcc-arm-none-eabi.cmake").write_text('set(TARGET_FLAGS "-mcpu=cortex-m0plus")\n', encoding="utf-8")
+            built = build_cmsis_dsp_gcc_static_lib(proj, str(gcc_bin), packs_dir=str(packs), backup_mgr=BackupManager(Path(td) / "b"))
+            self.assertEqual(built["lib_rel"], "lib/libarm_cortexM0plusl_math_gcc.a")
+            self.assertIn("-mfloat-abi=soft", built["gcc_flags"])
+            nm = run_process([str(gcc_bin / "arm-none-eabi-nm.exe"), "--defined-only", str(built["lib_path"])], timeout=60)
+            for sym in ("arm_rfft_fast_f32", "arm_cfft_f32", "arm_bitreversal_32", "arm_mat_inverse_f32"):
+                self.assertIn(f" {sym}", nm.stdout)
+            self.assertTrue(built["cmake_linked"])
+            rep = scan_keil_gcc_compatibility(proj)
+            self.assertTrue(rep.has_gcc_dsp_lib)
+            again = build_cmsis_dsp_gcc_static_lib(proj, str(gcc_bin), packs_dir=str(packs))
+            self.assertFalse(again["cmake_linked"])
+
+
+class TestLocalReadonlyEnvironment(unittest.TestCase):
+    def test_scan_environment_readonly(self) -> None:
+        report = scan_environment()
+        names = {t.name for t in report.tools}
+        for key in ("arm-none-eabi-gcc", "cmake", "ninja", "openocd", "clangd"):
+            self.assertIn(key, names)
+        for com in report.com_ports:
+            self.assertNotIn("\ufffd", com.name)
+        self.assertEqual(len(compute_readiness_summary(report)), 5)
+        if report.keil.packs_dir and Path(report.keil.packs_dir).is_dir():
+            self.assertIsInstance(list_installed_keil_packs(report.keil.packs_dir), list)
+        md = generate_newcomer_acceptance_report(report, member_tag="测试成员")
         self.assertIn("验收结论", md)
+        self.assertIn("测试成员", md)
+        with tempfile.TemporaryDirectory() as td:
+            fake = Path(td) / "openocd.exe"
+            fake.write_bytes(b"MZ")
+            self.assertEqual(inspect_openocd_integrity(fake)[0], "conflict")
+
+    def test_keil_and_hpm_detection_readonly(self) -> None:
+        installs = detect_keil_installations()
+        if not installs:
+            self.skipTest("本机未安装 Keil")
+        for inst in installs:
+            if inst.product_type == "MDK-ARM":
+                self.assertTrue(inst.supports_arm_pack)
+            else:
+                self.assertFalse(inst.supports_arm_pack)
+
+    def test_hpm_detection_readonly(self) -> None:
+        sdks = detect_hpm_sdks()
+        if not sdks:
+            self.skipTest("本机未检测到先楫 HPM sdk_env")
+        self.assertTrue(Path(sdks[0].hpm_sdk_base).is_dir())
+
+
+class TestRealSamples(unittest.TestCase):
+    """基于真实样本工程的只读解析 + 临时副本写入测试（样本缺失时 skipped）。"""
+
+    def test_keil_sample_parse_and_modes(self) -> None:
+        if not SAMPLE_KEIL_UVPROJX.is_file():
+            self.skipTest(f"Keil 样本不存在：{SAMPLE_KEIL_UVPROJX}")
+        info = parse_uvprojx(SAMPLE_KEIL_UVPROJX)
+        self.assertIn("STM32F103", info.device)
+        self.assertEqual((info.mcpu, info.openocd_target), ("cortex-m3", "target/stm32f1x.cfg"))
+        self.assertTrue(info.user_sources)
+        self.assertTrue(any("startup_stm32f103xb.s" in s for s in info.skipped_files))
+        self.assertTrue(detect_freertos_and_rtt(SAMPLE_KEIL_DIR)[0])
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            mgr = BackupManager(tmp / "b")
+            info.project_root = str(tmp / "keil_copy")
+            Path(info.project_root).mkdir()
+            text = generate_clangd_for_keil_mode_a(info, backup_mgr=mgr).read_text(encoding="utf-8")
+            self.assertIn("-mcpu=cortex-m3", text)
+            if (SAMPLE_H7_DIR / "CMakeLists.txt").is_file():
+                info2 = parse_uvprojx(SAMPLE_KEIL_UVPROJX)
+                cm = tmp / "new" / "CMakeLists.txt"
+                cm.parent.mkdir()
+                shutil.copy2(SAMPLE_H7_DIR / "CMakeLists.txt", cm)
+                res = migrate_keil_to_cmake_mode_b(info2, cm, backup_mgr=mgr)
+                self.assertTrue(res["added_sources"])
+                parse_cmake_commands(cm.read_text(encoding="utf-8"))
+                self.assertTrue(all(s.startswith("..") or (cm.parent / s).exists() for s in res["added_sources"]))
+
+    def test_h7_sample_health_ld_and_elf(self) -> None:
+        if not SAMPLE_H7_DIR.is_dir():
+            self.skipTest(f"H7 样本不存在：{SAMPLE_H7_DIR}")
+        chk = inspect_h7_linker_script(SAMPLE_H7_LD)
+        self.assertTrue(chk.is_h7 and chk.has_ram_d2_section)
+        health = {h.name: h.status for h in inspect_project_health(SAMPLE_H7_DIR)}
+        self.assertEqual(health["CMakeLists.txt"], "ok")
+        self.assertEqual(health["STM32H7 .ram_d2"], "ok")
+        self.assertEqual(detect_project_name_and_chip(SAMPLE_H7_DIR)[0], "H743_LCD_ST7796")
+        gcc_bin = find_arm_gcc_bin()
+        if not SAMPLE_H7_ELF.is_file() or gcc_bin is None:
+            self.skipTest("缺少 H7 样本 ELF 或 arm-none-eabi-nm，跳过 ELF 审计部分")
+        nm, size, arch = resolve_binutils_for_elf(SAMPLE_H7_ELF, [str(gcc_bin)], [])
+        self.assertEqual(arch, "ARM")
+        mem = analyze_elf_memory_usage(SAMPLE_H7_ELF, nm, size)
+        self.assertTrue(mem.is_h7_layout)
+        self.assertTrue(mem.ld_path.upper().endswith("_FLASH.LD"))
+        self.assertGreater(mem.text_bytes, 0)
+        audit = analyze_elf_dma_risks(SAMPLE_H7_ELF, nm)
+        self.assertGreater(audit.total_symbols, 10)
+        svd = find_svd_for_chip("STM32H743", [local_appdata() / "Arm" / "Packs"])
+        if svd:
+            self.assertTrue(svd.lower().endswith(".svd"))
+
+    def test_ses_sample_parse(self) -> None:
+        if SAMPLE_SES_EMP is None or not SAMPLE_SES_EMP.is_file():
+            self.skipTest("未设置 TOOLBOX_SAMPLE_SES 或样本不存在")
+        info = parse_emproject(SAMPLE_SES_EMP)
+        self.assertGreater(len(info.source_files), 10)
+        self.assertGreater(len(info.include_dirs), 5)
+
+
+class TestReviewRegressions(unittest.TestCase):
+    """独立复审发现问题的回归测试。"""
+
+    def test_f8_user_runtask_binding_is_preserved(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            kb = Path(td) / "kb.json"
+            user = {"key": "f8", "command": "workbench.action.tasks.runTask", "args": "My Deploy", "when": "editorTextFocus"}
+            kb.write_text(json.dumps([user]), encoding="utf-8")
+            _, applied, conflicts, _ = apply_keil_keybindings(kb, "cmsis-dap", BackupManager(Path(td) / "b"))
+            self.assertTrue(any("F8" in c for c in conflicts))
+            loaded = read_jsonc_file(kb)
+            self.assertIn(user, loaded)
+            # 工具箱自己的旧绑定可以更新，并保留 when
+            kb.write_text(json.dumps([{"key": "f8", "command": "workbench.action.tasks.runTask", "args": "Flash (OpenOCD DAP-Link)", "when": "x"}]), encoding="utf-8")
+            _, applied, conflicts, _ = apply_keil_keybindings(kb, "stlink", BackupManager(Path(td) / "b"), task_prefix="board_f4:")
+            self.assertEqual(conflicts, [])
+            f8 = [x for x in read_jsonc_file(kb) if x["key"] == "f8"][0]
+            self.assertEqual((f8["args"], f8["when"]), ("board_f4: Flash (OpenOCD ST-Link)", "x"))
+
+    def test_cmake_defines_case_sensitive_and_literal_target(self) -> None:
+        out, added = inject_items_into_cmake_text(
+            "add_executable(${CMAKE_PROJECT_NAME})\ntarget_compile_definitions(${CMAKE_PROJECT_NAME} PRIVATE debug)\n",
+            "target_compile_definitions",
+            ["DEBUG", "debug"],
+        )
+        self.assertEqual(added, ["DEBUG"])
+        cm = "project(foo C)\nadd_executable(foo main.c)\ntarget_sources(foo PRIVATE b.c)\n"
+        out, added = inject_items_into_cmake_text(cm, "target_sources", ["b.c", "c.c"])
+        self.assertEqual(added, ["c.c"])
+        self.assertNotIn("${CMAKE_PROJECT_NAME}", out)
+        self.assertEqual(sum(1 for c in parse_cmake_commands(out) if c.lname == "target_sources"), 1)
+        out2, _ = inject_items_into_cmake_text("add_executable(bar main.c)\n", "target_include_directories", ["inc"])
+        self.assertIn("target_include_directories(bar PRIVATE", out2)
+
+    def test_float_abi_defaults_and_wl(self) -> None:
+        from core.keil_migrate import resolve_dsp_core_profile
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (p / "cmake").mkdir()
+            (p / "cmake" / "tc.cmake").write_text('set(TARGET_FLAGS "-mcpu=cortex-m4")\n', encoding="utf-8")
+            self.assertEqual(resolve_dsp_core_profile(p).float_abi, "soft")
+            (p / "cmake" / "tc.cmake").write_text('set(TARGET_FLAGS "-mcpu=cortex-m4 -mfpu=fpv4-sp-d16 -mfloat-abi=hard")\n', encoding="utf-8")
+            self.assertEqual(resolve_dsp_core_profile(p).lib_suffix, "M4lf")
+        from core.chip_db import guess_core_profile
+
+        self.assertEqual(guess_core_profile("STM32WL55JC").float_abi, "soft")
+
+    def test_dsp_library_lands_next_to_project_not_temp(self) -> None:
+        """静态库在输出目录旁打包再替换，工程与 %TEMP% 不在同一盘时也不会失败。"""
+        gcc_bin, packs = find_arm_gcc_bin(), find_packs_dir()
+        if gcc_bin is None or packs is None:
+            self.skipTest("缺少 arm-none-eabi-gcc 或 CMSIS-DSP Pack")
+        base = PROJECT_ROOT / ".test_tmp"
+        base.mkdir(exist_ok=True)
+        try:
+            with tempfile.TemporaryDirectory(dir=base) as td:
+                proj = Path(td)
+                (proj / "CMakeLists.txt").write_text("set(CMAKE_PROJECT_NAME d)\nadd_executable(${CMAKE_PROJECT_NAME})\n", encoding="utf-8")
+                (proj / "x.ioc").write_text("Mcu.CPN=STM32F407VGT6\n", encoding="utf-8")
+                built = build_cmsis_dsp_gcc_static_lib(proj, str(gcc_bin), packs_dir=str(packs))
+                self.assertTrue(Path(str(built["lib_path"])).is_file())
+                self.assertFalse(any(proj.rglob("*.tmp")))
+        finally:
+            shutil.rmtree(base, ignore_errors=True)
+
+    def test_locked_tool_dir_is_not_half_deleted(self) -> None:
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            old = root / "ninja"
+            old.mkdir()
+            (old / "ninja.exe").write_bytes(b"old")
+            (root / "_downloads").mkdir()
+            z = root / "_downloads" / "ninja-win.zip"
+            with zipfile.ZipFile(z, "w") as zf:
+                zf.writestr("ninja.exe", "new")
+            spec = ToolDownloadSpec("ninja", "Ninja", "t", "https://example.invalid/ninja-win.zip", "ninja", "ninja.exe", sha256=hashlib.sha256(z.read_bytes()).hexdigest())
+            with mock.patch("core.downloader.os.rename", side_effect=PermissionError("in use")):
+                with self.assertRaises(RuntimeError):
+                    download_and_install_tool(spec, root)
+            self.assertEqual((old / "ninja.exe").read_bytes(), b"old")
+            out = download_and_install_tool(spec, root)
+            self.assertEqual((Path(out) / "ninja.exe").read_bytes(), b"new")
+            self.assertFalse(any(p.name.startswith("_old_") for p in root.iterdir()))
 
 
 if __name__ == "__main__":

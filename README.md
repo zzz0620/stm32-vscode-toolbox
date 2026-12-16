@@ -1,93 +1,116 @@
-# STM32 & HPM6750 VS Code Toolbox (V1.5)
+# STM32 & HPM VS Code Toolbox (v1.6.0)
 
-面向 STM32 与先楫 HPM6750 等 RISC-V 开发者/机器人战队的桌面配置与迁移工具（Python 3.13 + PySide6），用于在 5 分钟内完成「VS Code + CMake + GCC + Ninja + clangd + OpenOCD + 调试器」开发环境部署、多板 Monorepo 统一配置、旧 Keil 迁移以及 HPM6750 替代 SEGGER Embedded Studio 配置。
+面向 STM32 与先楫 HPM6750 等 RISC-V 开发者 / 机器人战队的桌面配置与迁移工具（Python 3.11+ / PySide6）。用于部署「VS Code + CMake + GCC + Ninja + clangd + OpenOCD + 调试器」开发环境、多板 Monorepo 统一配置、旧 Keil 工程迁移，以及用 VS Code 替代 SEGGER Embedded Studio 开发 HPM 芯片。
 
-> 详细原理与逐页拆解见 [功能说明与技术原理.md](功能说明与技术原理.md)。
+> 逐页功能与底层原理见 [功能说明与技术原理.md](功能说明与技术原理.md)。
 
 ## 核心功能（6 栏导航）
 
-1. **环境与硬件体检**
-   - 顶部 **5 项环境就绪总览条**（编译链 / 代码补全 / OpenOCD 完整版 / IDE 环境 / 硬件下载器），打开即知能否开工。
-   - 自动只读检测 VS Code 路径、`settings.json` / `keybindings.json`、STM32CubeMX、Keil 多实例 (`MDK-ARM` / `C51` / `C251` / `C166`)、`User PATH` 条目数与长度预警及系统代理。
-   - 扫描 `User / Machine PATH` 及常见本机工具目录（`arm-none-eabi-gcc`、`arm-none-eabi-gdb`、`cmake`、`ninja`、`openocd`、`clangd`），自动标红缺失 `stm32h7x.cfg` / `scripts` 的裁剪版 OpenOCD 等冲突。
-   - 扫描已接入 USB 下载器（`CMSIS-DAP / DAPLink`、`ST-Link`、`J-Link`）与可用串口 `COMx`，支持一键 OpenOCD 硬件握手测试（区分「连上芯片 / 只连上下载器未见芯片 / 未检测到下载器」）。
-   - **战队新人环境一键验收单**：一键汇总 5 项就绪、工具链、插件与硬件握手结论，支持一键复制到剪贴板或导出 `.md` 发群核验。
+1. **环境与硬件体检**（只读）
+   - 5 项就绪总览：编译链 / 代码补全 / OpenOCD 完整版 / IDE 环境 / 硬件下载器。
+   - 检测 VS Code、STM32CubeMX、Keil 多实例（MDK-ARM / C51 / C251 / C166）、先楫 sdk_env、系统代理、User PATH 条目数与长度。
+   - 扫描 PATH 与各固定磁盘常见目录中的 `arm-none-eabi-gcc/gdb`、`cmake`、`ninja`、`openocd`、`clangd`，标红缺 `stm32h7x.cfg` 的裁剪版 OpenOCD。
+   - 识别已接入的 CMSIS-DAP / ST-Link / J-Link 与串口，OpenOCD 握手测试（不擦写 Flash）。
+   - 新人环境验收单：一键复制或导出 Markdown。
 
 2. **VS Code 插件管理**
-   - 顶部实时展示插件健康汇总（全家桶就绪率、冲突数、冗余数、孤儿残留数及可释放体积 MB）。
-   - 读取全部已激活插件并对照 `extensions.json` 查出磁盘上的孤儿残留目录（含空清单保护防误删），按嵌入式规则表分类标注，支持勾选批量卸载、一键清理孤儿目录、一键安装 `CMake + clangd + Cortex-Debug` 调试全家桶。
+   - 健康汇总（全家桶就绪率、冲突 / 冗余 / 孤儿目录数与体积）。
+   - 孤儿目录判定同时对照默认配置与全部 VS Code Profiles 的 `extensions.json`，清单为空或损坏时拒绝判定；删除前再次核对。
 
 3. **工具链与离线包**
-   - 下载表新增「本机状态」列避免重复下载；默认工具根目录自适应非 C 盘（`E:\Tools` / `D:\Tools`，无非 C 盘自动降级 `LOCALAPPDATA\STM32_Tools`），支持代理开关与无 VPN 国内镜像自动回退下载解压。
-   - 支持一键前置写入当前用户 `User PATH`（自动备份原值、超 1950 字符长度预警、绝不删除已有路径、绝不修改系统级 `Machine PATH`）。
-   - **免 Keil 独立 `.svd` 芯片库**：自动清点本地已有 `.svd`，支持按型号从 `cmsis-svd-data` 拉取。
-   - **Keil Pack 镜像离线安装（27 项官方 Pack + 多 Keil 实例探测）**：支持按需“仅下载 `.pack`”或“自动安装配置到选中的 Keil MDK-ARM”，也支持导入本地 `.pack`。
+   - 下载解压 xPack OpenOCD、clangd、Ninja、CMake、Arm GNU Toolchain、先楫 sdk_env。所有压缩包做 SHA256 校验（GitHub 最新版取 Release API 的 digest，兜底直链使用内置哈希）；没有哈希时只走官方源，不经过第三方加速镜像。
+   - 新版本解压并确认可执行文件存在后才替换旧版本，失败时保留原安装。
+   - User PATH 前置写入：写入前快照（含注册表值类型），保留 `%USERPROFILE%` 等变量写法与 `REG_EXPAND_SZ` 类型，不删除已有条目，不修改 Machine PATH。读取 User PATH 失败时禁止写入。
+   - 独立 `.svd`（cmsis-svd-data）与 27 个 Keil Pack 离线包；「安装到 Keil」默认不勾选。
 
 4. **体感配置、快捷键与战队预设**
-   - 11 项全局 `settings.json` 配置均标明“带来什么体感提升”与实时状态，右侧提供**应用前变更预览**，严格保留原有无关字段（如 `claudeCode.*`）。
-   - **v1.5 新增**：移除全局 `--compile-commands-dir`（兼容多板 Monorepo 自治）、隐藏 CMake 底栏易误触执行 `.elf` 的运行(`▶`)/调试按钮、`editor.inlayHints.enabled: "offUnlessPressed"`（按住 `Ctrl+Alt` 才显示灰底形参提示）、统一写入 `embedded.*` 本机路径变量支持团队零硬编码共享。
-   - 一键绑定 Keil 肌肉记忆快捷键 `F7`（编译）/`F8`（编译并烧录，支持纯注释 `keybindings.json` 与冲突保护）；支持导入/导出 `.json` 战队预设。
+   - 11 项全局 `settings.json` 配置，附实际效果、当前状态与应用前变更预览；写入时原位修改，保留原文件注释与排版（结构特殊无法原位修改时会提前提示）。
+   - F7 编译 / F8 编译并烧录快捷键（不覆盖已有冲突绑定）；战队预设导入导出（不含密钥）。
+   - 这里填写的工具路径是全局唯一来源，其他页面统一读取。
 
-5. **工程配置、内存审计、烧录急救与多平台迁移（全部 5 个子页支持上下滚动）**
-   - **CubeMX CMake 配置**：
-     - 括号深度安全注入业务 `.c/.h` 到根目录 `CMakeLists.txt`、生成 `.clangd` 与清爽无回显单行绿/红摘要 `tasks.json` / `launch.json`（含 `liveWatch`、`FreeRTOS` 线程视图、`SEGGER RTT`）；
-     - **多板 Monorepo 追加合并模式**：填写上级总仓根目录后按板子前缀幂等追加到总仓 `.vscode/`（保留原 `compounds`/`inputs`），多板共存时自动把 `cmake.sourceDirectory` 升级为数组；
-     - **团队可共享模式（零盘符硬编码）**：仓库内输出 `${config:cortex-debug.openocdPath}`、`${config:embedded.svdDir}/<chip>.svd` 等占位符；
-     - **一键试编 + `clangd --check` 零红线验收** & **平级共享库（如 `robofusionlib`）`.clangd` 上下文一键切换**。
-   - **Flash/RAM 占用与 H7 审计（兼容 ARM & RISC-V `.elf`）**：各存储区占用率进度条 + **Top 25 大符号排行**（支持全部 / 仅 RAM / 仅 FLASH 精确筛选与导出 `.md`）+ H7 `.ram_d2` 一键补入与 DTCMRAM DMA 风险审计。
-   - **独立固件一键烧录与芯片急救**：支持直接拖拽或选择 `.elf/.hex/.bin` 烧录（STM32 & HPM），提供 `Connect Under Reset`、芯片信息读取与 `Mass Erase` 全片擦除救砖。
-   - **先楫 HPM6750 等 RISC-V VS Code 配置（替代 SES）**：
-     - 新 CMake 工程：多套 `sdk_env` 探测与工程级隔离配置；
-     - 老 SES `.emProject` 方案 1：支持展开 `$(ProjectDir)`/`$(StudioDir)`、跳过排除节点、区分 `.c`/`.cpp` 生成 `compile_commands.json` + 极简 `.clangd`，支持 Monorepo 合并、零硬编码团队模式与一键试编验收。
-   - **旧 Keil `.uvprojx` 迁移**：模式 A（零侵入 `.clangd`）与模式 B（迁入 CubeMX CMake）；新增 **Keil → GCC 14 兼容体检**（行号级扫描 `stdint` 冲突、`__packed`、`arm_math.h`、`RVDS` 残留）与 **本机 `ARM.CMSIS-DSP` 源码一键编 `.a` 并自动链接**。
+5. **工程配置、内存审计、烧录急救与多平台迁移**（5 个子页）
+   - **CubeMX CMake**：按 CMake 语法解析 `CMakeLists.txt` 后追加业务源码 / 头文件目录（保留注释与换行风格，写前自检）；生成 `.clangd`；生成或合并 `.vscode/{settings,tasks,launch}.json`，默认保留用户已有任务与调试配置。支持多板 Monorepo（`cmake.sourceDirectory` 自动升级为数组）与团队零硬编码模式（`${config:...}` 占位符）。一键试编（首次自动执行 configure）+ `clangd --check` 验收；平级共享库 `.clangd` 上下文切换。
+   - **Flash/RAM 与 H7 审计**：按 ELF 头（含大小端）识别 ARM / RISC-V，自动选用 `*_FLASH.ld`，存储区占用率 + Top 25 符号；仅在链接脚本含 DTCMRAM / RAM_D2 时执行 H7 DMA 风险审计；`.ram_d2` 段一键补入（只在 SECTIONS 块内修改）。
+   - **固件烧录与急救**：`.elf/.hex/.bin` 烧录（路径含空格也可）、Connect Under Reset、读取芯片信息、全片擦除（遍历全部 Flash bank）。
+   - **先楫 HPM**：hpm_sdk CMake 工程生成 / 合并 VS Code 配置（支持团队模式与 Monorepo）；老 SES `.emProject` 方案 1（展开 `$(ProjectDir)` 等宏与自定义 `macros`，无法展开的条目会列出提示）。
+   - **旧 Keil 迁移**：解析 `.uvprojx`（多 Target、排除不参与编译的文件）；模式 A 零侵入 `.clangd`；模式 B 迁入 CMake（跨目录自动换算相对路径）；Keil → GCC 兼容体检（先去除注释再扫描）；CMSIS-DSP 编库：编译 Pack 自带的分组聚合源文件（FFT、矩阵、滤波等全部函数），ABI 取自工程真实编译参数，识别不出内核时报错而不是默认 M4。
 
 6. **备份回滚与实时日志**
-   - 每次修改配置前（含首次新建文件，记录 `existed=False`）均生成带防撞后缀的时间戳快照，支持一键还原（只读程序目录自动回退至 `%LOCALAPPDATA%\STM32_VSCode_Toolbox\backups`）。
-   - 底部常驻可折叠纯文本实时日志；全部耗时任务放后台 `QThread` 执行并带按钮防重入与关窗安全提示。
+   - 每次写盘前快照（新建文件记录 `existed=False`）；还原前先给当前状态再拍一张快照，还原本身可撤销；确认框会说明「覆盖」还是「删除」。
+   - 备份位于 `%LOCALAPPDATA%\STM32_VSCode_Toolbox\backups`（可用 `STM32_TOOLBOX_HOME` 覆盖），旧版本放在程序目录 `backups\` 下的快照仍可查看与还原。
+
+所有耗时操作在后台线程执行：同类任务互斥、按钮自动禁用、可取消（结束 openocd / cmake 等子进程树），关窗时先请求取消、全部停止后再退出。
 
 ## 安全边界
 
-- 绝不修改系统级 `HKLM` 注册表与 `Machine PATH`（系统代理与 PATH 现状均为只读查询；User PATH 更新仅通过 `.NET Environment.SetEnvironmentVariable(..., 'User')` 写入当前用户环境并在写入前自动快照备份）。
-- `settings.json` / `keybindings.json` 采用 JSONC 容错解析与原子替换，修改前强制快照备份。
+- 不写 HKLM 注册表，不改 Machine PATH；唯一的注册表写入是 `HKCU\Environment\Path`（用户确认后，且已快照）。
+- 所有写文件操作都先快照，再原子替换写入。
+- 下载的可执行压缩包必须通过 SHA256 校验才会解压。
+- 仓库内生成的 `.vscode/` 在团队模式下不含任何本机绝对路径。
 
 ## 目录结构
 
 ```text
-├── main.py                      # 程序启动入口
+├── main.py                    # 启动入口（单实例锁 + 异常日志）
 ├── core/
-│   ├── backup.py                # 快照备份/回滚 + JSONC 容错读写
-│   ├── env_scanner.py           # 工具/PATH冲突/USB下载器/COM口扫描 + OpenOCD握手 + 新人验收单
-│   ├── extensions.py            # VS Code 插件分类/孤儿检测/装卸
-│   ├── downloader.py            # 代理/镜像下载工具链 + User PATH + SVD + Keil Pack离线安装
-│   ├── vscode_config.py         # 11项体感配置 + F7/F8快捷键 + 战队预设导入导出
-│   ├── project_migrator.py      # CMake注入 + Monorepo合并 + 兼容体检/DSP编库 + 试编验收 + ELF审计 + 烧录急救 + .uvprojx迁移
-│   └── hpm_support.py           # 先楫 HPM6750 sdk_env 探测与老 SES .emProject 方案 1 接管
+│   ├── paths.py               # 程序数据目录、固定盘符与工具探测根目录（统一路径解析层）
+│   ├── proc.py                # 可取消 / 可超时的子进程与 CancelToken
+│   ├── winenv.py              # User PATH 读写（保留 REG_EXPAND_SZ）
+│   ├── textio.py / jsonc.py   # 保留换行与注释的原子文本 / JSONC 读写
+│   ├── backup.py              # 快照备份与回滚
+│   ├── env_scanner.py         # 环境、PATH 冲突、硬件扫描、握手、验收单
+│   ├── extensions.py          # VS Code 插件分类、孤儿目录、装卸
+│   ├── downloader.py          # 工具链 / SVD / Keil Pack 下载与 User PATH 前置
+│   ├── vscode_config.py       # 全局体感配置、快捷键、战队预设
+│   ├── chip_db.py             # STM32 系列 → OpenOCD target / 内核 / ABI
+│   ├── cmake_ops.py           # CMakeLists.txt 解析与注入
+│   ├── vscode_workspace.py    # .vscode / .clangd 统一生成管线
+│   ├── stm32_workspace.py     # STM32 工程配置、工程体检、共享库上下文
+│   ├── elf_audit.py           # ELF 占用、H7 链接脚本、DMA 审计
+│   ├── flash_ops.py           # 独立烧录与芯片急救
+│   ├── keil_migrate.py        # Keil 解析、模式 A/B、兼容体检、CMSIS-DSP
+│   ├── project_verify.py      # 一键试编 + clangd 验收
+│   ├── hpm_support.py         # 先楫 sdk_env 与 SES 工程
+│   └── project_migrator.py    # 兼容层（转发导出上述模块）
 ├── ui/
-│   └── main_window.py           # PySide6 极简工程灰白风主界面（6栏导航 + 可滚动子页）
+│   ├── main_window.py         # 主窗口骨架、日志区、关窗流程
+│   ├── task_runner.py         # 后台任务调度（互斥 / 取消 / 异常）
+│   ├── app_state.py           # 跨页面共享状态
+│   ├── common.py              # 样式、自动换行按钮行、页面基类
+│   └── pages/                 # 6 个导航页与 5 个工程子页
 ├── tests/
-│   └── test_core.py             # 跨机隔离 + 本机只读非破坏性自动化测试
-├── dist/启动工具箱.bat           # 智能一键启动脚本（探活 PySide6 优先跑源码，否则自动回退最新 .exe）
-├── build_exe.ps1                # PyInstaller 单文件打包脚本
-├── 功能说明与技术原理.md          # 逐页功能与底层技术原理解析
+│   ├── test_core.py           # 核心逻辑（本机依赖缺失时显示为 skipped）
+│   └── test_ui.py             # 离屏界面冒烟与 TaskRunner 测试
+├── build_exe.ps1              # 先跑测试再打包单文件 exe，并生成 .sha256
 └── requirements.txt
 ```
 
 ## 快速启动与测试
 
 ```powershell
-# 1. 安装依赖（需 Python 3.11+）
 python -m pip install -r requirements.txt
-
-# 2. 启动图形界面（或直接双击 dist\启动工具箱.bat）
-python main.py
-
-# 3. 运行非破坏性自动化测试
-python -m unittest tests/test_core.py -v
-
-# 4. 打包单文件 .exe（可选）
-.\build_exe.ps1 -OutputName STM32_VSCode_Toolbox_v1.5.0
 ```
+
+```powershell
+python main.py
+```
+
+```powershell
+$env:QT_QPA_PLATFORM = "offscreen"; python -m unittest tests.test_core tests.test_ui -v
+```
+
+```powershell
+.\build_exe.ps1
+```
+
+测试中依赖本机环境的用例可通过环境变量指定：`TOOLBOX_SAMPLE_KEIL`、`TOOLBOX_SAMPLE_H7`、`TOOLBOX_SAMPLE_SES`（样本工程，只读）、`TOOLBOX_ARM_GCC_BIN`、`TOOLBOX_PACKS_DIR`。缺失时对应用例显示为 skipped。
+
+额外的工具 / sdk_env 探测目录可通过 `STM32_TOOLBOX_TOOL_DIRS`、`STM32_TOOLBOX_SDK_DIRS`（`;` 分隔）添加。
+
+## 发布
+
+`build_exe.ps1` 生成 `dist\STM32_VSCode_Toolbox_v<版本>.exe` 与同名 `.sha256`。Release 只上传这两个文件，不要打包整个 `dist\` 目录。
 
 ## 开源协议
 
-本项目基于 [MIT License](LICENSE) 开源。
+[MIT License](LICENSE)

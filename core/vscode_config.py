@@ -1,7 +1,8 @@
 """VS Code 全局体感配置、Keil F7/F8 快捷键与战队标准预设导入导出模块。
 
 安全约束：
-1. 读写 settings.json / keybindings.json 必须兼容 JSONC 注释与尾随逗号。
+1. 读写 settings.json / keybindings.json 兼容 JSONC 注释与尾随逗号，并原位修改以保留注释与排版；
+   结构过于特殊无法原位修改时才整文件重写，并在返回值与预览中明确提示。
 2. 仅更新用户明确勾选的配置键，严格保留全部原有无关字段（如 claudeCode.* 等）。
 3. 每次写入前自动生成 BackupManager 快照。
 """
@@ -13,9 +14,17 @@ from dataclasses import dataclass, field, asdict
 from pathlib import Path
 from typing import Any, Optional
 
-from core.backup import BackupManager, read_jsonc_file, write_json_atomic
-from core.env_scanner import default_tools_root
+from core.backup import BackupManager
 from core.extensions import RECOMMENDED_BUNDLE
+from core.jsonc import (
+    merge_jsonc_array_file,
+    merge_jsonc_object_file,
+    preview_object_merge,
+    read_jsonc_file,
+    write_json_atomic,
+)
+from core.paths import default_tools_root
+from core.vscode_workspace import CLANGD_BASE_ARGS
 
 
 @dataclass
@@ -45,6 +54,9 @@ class ToolchainPathHints:
     svd_dir: str = ""
     hpm_openocd_path: str = ""
     hpm_openocd_scripts_dir: str = ""
+    hpm_sdk_base: str = ""
+    riscv_toolchain_dir: str = ""
+    hpm_ninja_path: str = ""
 
 
 @dataclass
@@ -77,12 +89,7 @@ def build_settings_patch(
         if paths.clangd_path:
             patch["clangd.path"] = _to_posix(paths.clangd_path)
         # 不再写全局 --compile-commands-dir，统一由各工程目录 .clangd 内的 CompilationDatabase 自治（兼容多板 Monorepo）
-        patch["clangd.arguments"] = [
-            "--background-index",
-            "--completion-style=detailed",
-            "--header-insertion=never",
-            "--query-driver=**/*arm-none-eabi-gcc*,**/*gcc*",
-        ]
+        patch["clangd.arguments"] = list(CLANGD_BASE_ARGS)
 
     if options.apply_cmake_ninja:
         patch["cmake.configureOnOpen"] = True
@@ -141,6 +148,12 @@ def build_settings_patch(
             patch["embedded.hpmOpenocdPath"] = _to_posix(paths.hpm_openocd_path)
         if paths.hpm_openocd_scripts_dir:
             patch["embedded.hpmOpenocdScriptsDir"] = _to_posix(paths.hpm_openocd_scripts_dir)
+        if paths.hpm_sdk_base:
+            patch["embedded.hpmSdkBase"] = _to_posix(paths.hpm_sdk_base)
+        if paths.riscv_toolchain_dir:
+            patch["embedded.riscvToolchainDir"] = _to_posix(paths.riscv_toolchain_dir)
+        if paths.hpm_ninja_path:
+            patch["embedded.hpmNinjaPath"] = _to_posix(paths.hpm_ninja_path)
 
     return patch
 
@@ -317,6 +330,15 @@ def preview_settings_changes(
     if has_claude:
         preserve_note += "（含 claudeCode.* 密钥配置）"
     lines.append(preserve_note)
+    if patch:
+        try:
+            merge = preview_object_merge(settings_path, patch)
+            if merge.had_comments and not merge.preserved_format:
+                lines.append("[注意] 该文件结构特殊无法原位修改，应用时将整文件重写，注释会丢失（原文件会先完整备份）")
+            elif merge.had_comments:
+                lines.append("[格式] 原文件中的注释与排版会原样保留")
+        except (OSError, ValueError):
+            pass
     return lines
 
 
@@ -325,42 +347,50 @@ def apply_vscode_settings(
     options: SettingsOptions,
     paths: ToolchainPathHints,
     backup_mgr: BackupManager,
-) -> tuple[str, list[str]]:
-    """安全备份并以 JSONC 容错方式增量写入 VS Code 全局 settings.json。
+) -> tuple[str, list[str], bool]:
+    """安全备份并增量写入 VS Code 全局 settings.json（原位修改，保留注释与排版）。
 
-    返回 (snapshot_id, updated_keys)。
+    返回 (snapshot_id, updated_keys, comments_preserved)。comments_preserved=False 表示原文件
+    含注释但结构特殊、只能整文件重写（原文件已完整备份）。
     """
     target = Path(settings_path)
     existing = read_jsonc_file(target, default={})
     if not isinstance(existing, dict):
         raise ValueError(f"settings.json 根节点不是 JSON 对象：{target}")
 
-    snap = backup_mgr.backup_file(target, tag="vscode_settings", description="修改 VS Code settings.json 前自动快照")
     patch = build_settings_patch(options, paths, existing_settings=existing)
-
-    merged = dict(existing)
-    merged.update(patch)
-    write_json_atomic(target, merged, indent=4)
-    return snap.snapshot_id, list(patch.keys())
+    snap = backup_mgr.backup_file(target, tag="vscode_settings", description="修改 VS Code settings.json 前自动快照")
+    result = merge_jsonc_object_file(target, patch)
+    return snap.snapshot_id, list(patch.keys()), result.preserved_format or not result.had_comments
 
 
 def apply_keil_keybindings(
     keybindings_path: Path | str,
     probe_type: str,
     backup_mgr: BackupManager,
-) -> tuple[str, list[str], list[str]]:
+    task_prefix: str = "",
+) -> tuple[str, list[str], list[str], bool]:
     """绑定 Keil 肌肉记忆快捷键 F7（编译）与 F8（编译并烧录），不覆盖已有冲突绑定。
 
-    返回 (snapshot_id, applied_messages, conflict_messages)。
+    task_prefix：Monorepo 中工程任务名带前缀（如 "board_f4: "）时传入，F8 才能找到对应的烧录任务。
+    返回 (snapshot_id, applied_messages, conflict_messages, comments_preserved)。
     """
     target = Path(keybindings_path)
     existing = read_jsonc_file(target, default=[])
     if not isinstance(existing, list):
         raise ValueError(f"keybindings.json 根节点不是 JSON 数组：{target}")
 
-    flash_task_label = (
+    prefix = task_prefix.strip()
+    if prefix and not prefix.endswith(" "):
+        prefix += " "
+    flash_task_label = prefix + (
         "Flash (OpenOCD ST-Link)" if probe_type.lower().startswith("stlink") else "Flash (OpenOCD DAP-Link)"
     )
+    own_flash_labels = {
+        p + lbl
+        for p in {"", prefix}
+        for lbl in ("Flash (OpenOCD ST-Link)", "Flash (OpenOCD DAP-Link)")
+    }
 
     desired = [
         {
@@ -376,6 +406,7 @@ def apply_keil_keybindings(
 
     snap = backup_mgr.backup_file(target, tag="vscode_keybindings", description="绑定 Keil F7/F8 快捷键前自动快照")
     updated = [dict(item) if isinstance(item, dict) else item for item in existing]
+    original_len = len(updated)
     applied: list[str] = []
     conflicts: list[str] = []
 
@@ -395,27 +426,43 @@ def apply_keil_keybindings(
             applied.append(f"新增绑定：{desc}")
             continue
 
-        # 检查是否已存在同命令绑定（安全幂等更新），否则视为用户自定义冲突，绝不覆盖
+        # 只有「工具箱自己写过的绑定」才允许更新：命令相同，且（F7 无 args / F8 的 args 是工具箱的烧录任务名）。
+        # 用户自己的 runTask 绑定（args 指向别的任务）一律视为冲突并保留。
         same_cmd_idx = None
         for idx in matching_indices:
-            if updated[idx].get("command") == rule["command"]:
+            item = updated[idx]
+            if item.get("command") != rule["command"]:
+                continue
+            if "args" in rule:
+                if item.get("args") in own_flash_labels:
+                    same_cmd_idx = idx
+                    break
+            elif not item.get("args"):
                 same_cmd_idx = idx
                 break
 
         if same_cmd_idx is not None:
-            updated[same_cmd_idx] = rule
+            new_rule = dict(rule)
+            if updated[same_cmd_idx].get("when"):
+                new_rule["when"] = updated[same_cmd_idx]["when"]
+            updated[same_cmd_idx] = new_rule
             desc = f"{rule['key'].upper()} -> {rule['command']}" + (
                 f" ({rule['args']})" if "args" in rule else ""
             )
             applied.append(f"更新同类绑定：{desc}")
         else:
-            existing_cmds = [str(updated[i].get("command", "")) for i in matching_indices]
+            existing_cmds = [
+                str(updated[i].get("command", "")) + (f"({updated[i]['args']})" if updated[i].get("args") else "")
+                for i in matching_indices
+            ]
             conflicts.append(
-                f"跳过 {rule['key'].upper()}：已存在冲突绑定 {', '.join(existing_cmds)}（按安全规则保留原绑定）"
+                f"跳过 {rule['key'].upper()}：已存在你自己的绑定 {', '.join(existing_cmds)}（按安全规则保留原绑定）"
             )
 
-    write_json_atomic(target, updated, indent=4)
-    return snap.snapshot_id, applied, conflicts
+    replacements = {i: updated[i] for i in range(original_len) if updated[i] != existing[i]}
+    appends = updated[original_len:]
+    result = merge_jsonc_array_file(target, replacements, appends)
+    return snap.snapshot_id, applied, conflicts, result.preserved_format or not result.had_comments
 
 
 def export_team_preset(preset: TeamPreset, dest_path: Path | str) -> Path:
@@ -445,7 +492,7 @@ def import_team_preset(src_path: Path | str) -> TeamPreset:
     return TeamPreset(
         schema_version=str(raw.get("schema_version") or "1.0"),
         preset_name=str(raw.get("preset_name") or "Imported-Preset"),
-        tools_root=str(raw.get("tools_root") or r"E:\Tools"),
+        tools_root=str(raw.get("tools_root") or default_tools_root()),
         proxy_enabled=bool(raw.get("proxy_enabled", False)),
         proxy_url=str(raw.get("proxy_url") or ""),
         probe_type=str(raw.get("probe_type") or "cmsis-dap"),

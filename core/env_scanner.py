@@ -8,20 +8,28 @@ from __future__ import annotations
 import json
 import os
 import re
-import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
-from core.backup import read_jsonc_file
 from core.hpm_support import HpmSdkInstallation, detect_hpm_sdks
+from core.jsonc import read_jsonc_file
+from core.paths import (
+    default_tools_root,  # noqa: F401  兼容旧导入路径
+    drive_subdirs,
+    local_appdata,
+    program_files_dirs,
+    roaming_appdata,
+    tool_search_roots,
+    unique_paths,
+)
+from core.proc import CREATE_NO_WINDOW, CancelToken, check_cancel, run_process  # noqa: F401
+from core.winenv import UserPathAccessError, read_user_path
 
 try:
     import winreg
 except ImportError:  # pragma: no cover
     winreg = None  # type: ignore
-
-CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 @dataclass
@@ -145,25 +153,13 @@ class EnvironmentReport:
     cubemx: CubeMXInfo = field(default_factory=lambda: CubeMXInfo(found=False, note="未检测"))
     user_path_length: int = 0
     hpm_sdks: list[HpmSdkInstallation] = field(default_factory=list)
+    user_path_error: str = ""
 
 
-def _run_hidden(cmd: list[str], timeout: float = 5.0) -> tuple[int, str, str]:
-    """静默执行子进程，不弹出控制台黑框。"""
-    try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            creationflags=CREATE_NO_WINDOW,
-        )
-        return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
-    except subprocess.TimeoutExpired:
-        return -1, "", f"执行超时（>{timeout}s）"
-    except OSError as exc:
-        return -2, "", str(exc)
+def _run_hidden(cmd: list[str], timeout: float = 5.0, cancel: Optional[CancelToken] = None) -> tuple[int, str, str]:
+    """静默执行子进程，不弹出控制台黑框（超时 -1，启动失败 -2）。"""
+    res = run_process(cmd, timeout=timeout, cancel=cancel)
+    return res.returncode, res.stdout.strip(), res.stderr.strip()
 
 
 def detect_system_proxy() -> ProxyConfig:
@@ -206,15 +202,21 @@ def _read_reg_path_readonly(hive: int, subkey: str) -> str:
 
 
 def get_raw_user_path() -> str:
-    """只读获取当前用户的原始 User PATH 字符串。"""
-    if winreg is not None:
-        return _read_reg_path_readonly(winreg.HKEY_CURRENT_USER, r"Environment")
-    return os.environ.get("PATH", "")
+    """只读获取当前用户的原始 User PATH 字符串（读取失败抛出 UserPathAccessError / OSError）。"""
+    return read_user_path()[0]
+
+
+def _safe_user_path() -> tuple[str, str]:
+    """体检用：返回 (User PATH, 错误说明)；读取失败不抛异常，只在报告中标注。"""
+    try:
+        return read_user_path()[0], ""
+    except (UserPathAccessError, OSError) as exc:
+        return "", f"读取 User PATH 失败：{exc}"
 
 
 def get_env_paths() -> tuple[list[str], list[str]]:
     """只读分别获取 User PATH 与 Machine PATH 条目列表。"""
-    user_raw = get_raw_user_path()
+    user_raw, _ = _safe_user_path()
     machine_raw = (
         _read_reg_path_readonly(
             winreg.HKEY_LOCAL_MACHINE,
@@ -237,20 +239,16 @@ def get_env_paths() -> tuple[list[str], list[str]]:
 
 def detect_vscode() -> VSCodePaths:
     """自动检测 VS Code 安装路径及用户配置文件路径。"""
-    appdata = Path(os.environ.get("APPDATA", Path.home() / "AppData/Roaming"))
-    local_appdata = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local"))
-    user_profile = Path(os.environ.get("USERPROFILE", Path.home()))
+    appdata = roaming_appdata()
+    user_profile = Path(os.environ.get("USERPROFILE") or Path.home())
 
     settings_json = appdata / "Code" / "User" / "settings.json"
     keybindings_json = appdata / "Code" / "User" / "keybindings.json"
-    extensions_dir = user_profile / ".vscode" / "extensions"
+    extensions_dir = Path(os.environ.get("VSCODE_EXTENSIONS") or (user_profile / ".vscode" / "extensions"))
 
-    candidate_cmds = [
-        Path(r"E:\Microsoft VS Code\bin\code.cmd"),
-        local_appdata / "Programs" / "Microsoft VS Code" / "bin" / "code.cmd",
-        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Microsoft VS Code" / "bin" / "code.cmd",
-        Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Microsoft VS Code" / "bin" / "code.cmd",
-    ]
+    candidate_cmds = [local_appdata() / "Programs" / "Microsoft VS Code" / "bin" / "code.cmd"]
+    candidate_cmds += [pf / "Microsoft VS Code" / "bin" / "code.cmd" for pf in program_files_dirs()]
+    candidate_cmds += [d / "bin" / "code.cmd" for d in drive_subdirs(("Microsoft VS Code", r"Software\Microsoft VS Code"))]
 
     user_paths, machine_paths = get_env_paths()
     for p in user_paths + machine_paths:
@@ -306,8 +304,7 @@ def inspect_keil_directory(root_dir: Path | str, source: str = "Manual") -> list
     if not root.is_dir():
         return []
 
-    local_appdata = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local"))
-    default_packs = str(local_appdata / "Arm" / "Packs")
+    default_packs = str(local_appdata() / "Arm" / "Packs")
 
     ini_path = root / "TOOLS.INI"
     sections = _parse_keil_tools_ini(ini_path) if ini_path.is_file() else {}
@@ -407,14 +404,9 @@ def detect_keil_installations() -> list[KeilInstallation]:
         r"Software\Keil_v5",
         r"Software\Keil_v5\MDK",
     )
-    for drive in ("C", "D", "E", "F", "G"):
-        d_root = Path(f"{drive}:\\")
-        if not d_root.exists():
-            continue
-        for rel in sub_patterns:
-            cand = d_root / rel
-            if (cand / "TOOLS.INI").is_file() or (cand / "UV4" / "UV4.exe").is_file():
-                candidate_roots.append((cand, "Local Scan"))
+    for cand in drive_subdirs(sub_patterns):
+        if (cand / "TOOLS.INI").is_file() or (cand / "UV4" / "UV4.exe").is_file():
+            candidate_roots.append((cand, "Local Scan"))
 
     installations: list[KeilInstallation] = []
     seen: set[tuple[str, str]] = set()
@@ -438,8 +430,7 @@ def detect_keil_installations() -> list[KeilInstallation]:
 
 def detect_keil() -> KeilInfo:
     """检测本机全部 Keil 实例并汇总主 MDK-ARM 信息（区分 C51/C251）。"""
-    local_appdata = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local"))
-    default_packs = str(local_appdata / "Arm" / "Packs")
+    default_packs = str(local_appdata() / "Arm" / "Packs")
     installations = detect_keil_installations()
 
     mdk_list = [i for i in installations if i.supports_arm_pack]
@@ -544,35 +535,10 @@ def _probe_tool_version(tool_name: str, exe_path: str) -> str:
     return first_line[:64]
 
 
-def default_tools_root() -> str:
-    """自适应选择默认工具根目录：优先已存在的非 C 盘（E:/D:/F:），全无则降级 LOCALAPPDATA\\STM32_Tools。"""
-    for drive in ("E", "D", "F"):
-        if Path(f"{drive}:\\").exists():
-            return f"{drive}:\\Tools"
-    local_appdata = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local"))
-    return str(local_appdata / "STM32_Tools")
-
-
 def _extra_local_candidates(executable: str) -> list[Path]:
-    """补充扫描常见工具目录（如 D:/E:\\Tools、ArmGNU、Program Files、AppData 等），便于发现未加 PATH 的可用工具。"""
-    local_appdata = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local"))
-    prog_files = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
-    prog_files_x86 = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
-    roots = [
-        Path(r"E:\Tools"),
-        Path(r"D:\Tools"),
-        Path(r"C:\ArmGNU"),
-        Path(r"E:\Qt\Tools\CMake_64\bin"),
-        local_appdata / "STM32_Tools",
-        local_appdata / "Programs" / "clangd",
-        prog_files / "CMake" / "bin",
-        prog_files / "LLVM" / "bin",
-        prog_files / "Arm GNU Toolchain",
-        prog_files_x86 / "Arm GNU Toolchain",
-        prog_files_x86 / "GNU Arm Embedded Toolchain",
-    ]
+    """补充扫描常见工具目录（各固定盘 Tools / ArmGNU、Program Files、AppData 及 STM32_TOOLBOX_TOOL_DIRS），深度 <= 3。"""
     found: list[Path] = []
-    for r in roots:
+    for r in tool_search_roots():
         if not r.exists():
             continue
         direct = r / executable
@@ -832,6 +798,7 @@ def test_openocd_handshake(
     interface_cfg: str = "interface/cmsis-dap.cfg",
     target_cfg: str = "target/stm32h7x.cfg",
     timeout: float = 8.0,
+    cancel: Optional[CancelToken] = None,
 ) -> HandshakeResult:
     """执行 OpenOCD 硬件握手探测，并输出清晰中文诊断结论。"""
     exe = Path(openocd_path)
@@ -854,7 +821,7 @@ def test_openocd_handshake(
         "init; targets; shutdown",
     ]
     cmd_str = " ".join(f'"{c}"' if " " in c else c for c in cmd)
-    code, out, err = _run_hidden(cmd, timeout=timeout)
+    code, out, err = _run_hidden(cmd, timeout=timeout, cancel=cancel)
     raw = "\n".join(x for x in (out, err) if x).strip()
     low = raw.lower()
 
@@ -926,14 +893,11 @@ def test_openocd_handshake(
 
 def detect_cubemx() -> CubeMXInfo:
     """只读检测本机 STM32CubeMX 安装路径。"""
-    candidates = [
-        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "STMicroelectronics" / "STM32Cube" / "STM32CubeMX" / "STM32CubeMX.exe",
-        Path(r"C:\Program Files\STMicroelectronics\STM32Cube\STM32CubeMX\STM32CubeMX.exe"),
-        Path(r"D:\STMicroelectronics\STM32Cube\STM32CubeMX\STM32CubeMX.exe"),
-        Path(r"E:\STMicroelectronics\STM32Cube\STM32CubeMX\STM32CubeMX.exe"),
-        Path(r"E:\Software\STM32CubeMX\STM32CubeMX.exe"),
-        Path(r"E:\Software\STMicroelectronics\STM32Cube\STM32CubeMX\STM32CubeMX.exe"),
-    ]
+    rel = Path("STMicroelectronics") / "STM32Cube" / "STM32CubeMX" / "STM32CubeMX.exe"
+    candidates = [pf / rel for pf in program_files_dirs()]
+    candidates += [d / rel for d in drive_subdirs(("", "Software"))]
+    candidates += [d / "STM32CubeMX.exe" for d in drive_subdirs(("STM32CubeMX", r"Software\STM32CubeMX"))]
+    candidates = unique_paths(candidates)
     user_paths, machine_paths = get_env_paths()
     for p in user_paths + machine_paths:
         candidates.append(Path(p) / "STM32CubeMX.exe")
@@ -1031,20 +995,23 @@ def compute_readiness_summary(report: EnvironmentReport) -> list[tuple[str, str,
     return summary
 
 
-def scan_environment() -> EnvironmentReport:
-    """执行完整环境与硬件体检。"""
+def scan_environment(cancel: Optional[CancelToken] = None) -> EnvironmentReport:
+    """执行完整环境与硬件体检（全部为只读查询）。"""
     vscode = detect_vscode()
+    check_cancel(cancel)
     keil = detect_keil()
     cubemx = detect_cubemx()
     hpm_sdks = detect_hpm_sdks()
     proxy = detect_system_proxy()
-    raw_user_path = get_raw_user_path()
+    raw_user_path, user_path_error = _safe_user_path()
     user_paths, machine_paths = get_env_paths()
+    check_cancel(cancel)
     tools = scan_toolchain(
         user_paths=user_paths,
         machine_paths=machine_paths,
         vscode_settings_path=vscode.settings_json,
     )
+    check_cancel(cancel)
     probes, com_ports = scan_hardware()
     return EnvironmentReport(
         vscode=vscode,
@@ -1058,6 +1025,7 @@ def scan_environment() -> EnvironmentReport:
         cubemx=cubemx,
         user_path_length=len(raw_user_path),
         hpm_sdks=hpm_sdks,
+        user_path_error=user_path_error,
     )
 
 

@@ -5,12 +5,12 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Iterable, Optional
 
-CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+from core.paths import roaming_appdata
+from core.proc import CancelToken, check_cancel, run_process
 
 # 一键安装的核心全家桶（CMake + clangd + Cortex-Debug 调试全家桶）
 RECOMMENDED_BUNDLE: list[tuple[str, str]] = [
@@ -70,30 +70,22 @@ def classify_extension(ext_id: str) -> tuple[str, str]:
     return "normal", "常规插件"
 
 
-def _run_code_cli(code_cmd: str, args: list[str], timeout: float = 60.0) -> tuple[int, str, str]:
+def _run_code_cli(
+    code_cmd: str,
+    args: list[str],
+    timeout: float = 60.0,
+    cancel: Optional[CancelToken] = None,
+) -> tuple[int, str, str]:
     cmd = ["cmd.exe", "/c", code_cmd, *args] if code_cmd.lower().endswith(".cmd") else [code_cmd, *args]
-    try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            creationflags=CREATE_NO_WINDOW,
-        )
-        return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
-    except subprocess.TimeoutExpired:
-        return -1, "", f"执行超时（>{timeout}s）"
-    except OSError as exc:
-        return -2, "", str(exc)
+    res = run_process(cmd, timeout=timeout, cancel=cancel)
+    return res.returncode, res.stdout.strip(), res.stderr.strip()
 
 
-def list_active_extensions(code_cmd: str) -> list[ExtensionItem]:
-    """调用 `code --list-extensions --show-versions` 获取全部激活插件并分类。"""
+def list_active_extensions(code_cmd: str, cancel: Optional[CancelToken] = None) -> list[ExtensionItem]:
+    """调用 `code --list-extensions --show-versions` 获取默认配置文件中激活的插件并分类。"""
     if not code_cmd or not Path(code_cmd).is_file():
         return []
-    code, out, _ = _run_code_cli(code_cmd, ["--list-extensions", "--show-versions"], timeout=20.0)
+    code, out, _ = _run_code_cli(code_cmd, ["--list-extensions", "--show-versions"], timeout=20.0, cancel=cancel)
     if code != 0 or not out:
         return []
 
@@ -111,35 +103,60 @@ def list_active_extensions(code_cmd: str) -> list[ExtensionItem]:
     return items
 
 
-def find_orphan_extension_dirs(extensions_dir: Path | str) -> list[ExtensionItem]:
-    """对照 extensions.json 扫描磁盘上未被注册的孤儿插件目录。"""
-    ext_root = Path(extensions_dir)
-    if not ext_root.is_dir():
+def default_profile_manifests() -> list[Path]:
+    """VS Code「配置文件 (Profiles)」各自的 extensions.json（非默认配置文件的插件只登记在这里）。"""
+    profiles_root = roaming_appdata() / "Code" / "User" / "profiles"
+    if not profiles_root.is_dir():
         return []
+    return sorted(p / "extensions.json" for p in profiles_root.iterdir() if (p / "extensions.json").is_file())
 
+
+def _registered_dirs_from_manifest(manifest_file: Path) -> Optional[set[str]]:
+    """解析一个 extensions.json；返回登记的目录名集合，解析失败返回 None。"""
+    try:
+        entries = json.loads(manifest_file.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(entries, list):
+        return None
+    names: set[str] = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        rel = entry.get("relativeLocation")
+        if rel:
+            names.add(os.path.normcase(str(rel).strip("/\\")))
+        loc = entry.get("location")
+        if isinstance(loc, dict):
+            fs_path = loc.get("fsPath") or loc.get("path")
+            if fs_path:
+                names.add(os.path.normcase(Path(str(fs_path)).name))
+    return names
+
+
+def find_orphan_extension_dirs(
+    extensions_dir: Path | str,
+    profile_manifests: Optional[Iterable[Path | str]] = None,
+) -> list[ExtensionItem]:
+    """对照默认 extensions.json 与全部 Profiles 的 extensions.json，扫描磁盘上未被任何配置登记的插件目录。
+
+    安全规则：主清单缺失、损坏或为空数组，或任一 Profile 清单损坏时，一律不判定孤儿，防止误删。
+    """
+    ext_root = Path(extensions_dir)
     manifest_file = ext_root / "extensions.json"
-    registered_dirs: set[str] = set()
-    if manifest_file.is_file():
-        try:
-            entries = json.loads(manifest_file.read_text(encoding="utf-8-sig"))
-            if isinstance(entries, list):
-                if len(entries) == 0:
-                    # extensions.json 为空数组时极可能是 VS Code 异常重写，拒绝判定孤儿目录以防全量误删
-                    return []
-                for entry in entries:
-                    rel = entry.get("relativeLocation")
-                    if rel:
-                        registered_dirs.add(os.path.normcase(str(rel).strip("/\\")))
-                    loc = entry.get("location")
-                    if isinstance(loc, dict):
-                        fs_path = loc.get("fsPath") or loc.get("path")
-                        if fs_path:
-                            registered_dirs.add(os.path.normcase(Path(fs_path).name))
-        except (OSError, ValueError):
-            # 若 extensions.json 损坏或无法解析，为避免误删，直接返回空列表
-            return []
-    else:
+    if not ext_root.is_dir() or not manifest_file.is_file():
         return []
+    main_names = _registered_dirs_from_manifest(manifest_file)
+    if not main_names:
+        # 清单损坏或为空数组：极可能是 VS Code 正在重写，拒绝判定以防全量误删
+        return []
+    registered_dirs = set(main_names)
+    manifests = default_profile_manifests() if profile_manifests is None else [Path(m) for m in profile_manifests]
+    for pm in manifests:
+        names = _registered_dirs_from_manifest(Path(pm))
+        if names is None:
+            return []
+        registered_dirs |= names
 
     orphans: list[ExtensionItem] = []
     for child in ext_root.iterdir():
@@ -153,7 +170,7 @@ def find_orphan_extension_dirs(extensions_dir: Path | str) -> list[ExtensionItem
                     ext_id=child.name,
                     version="孤儿目录",
                     category="orphan",
-                    note="未在 extensions.json 中注册的磁盘残留目录，可安全清理",
+                    note="默认配置与全部 Profiles 的 extensions.json 均未登记的磁盘残留目录",
                     location=str(child.resolve()),
                 )
             )
@@ -161,9 +178,10 @@ def find_orphan_extension_dirs(extensions_dir: Path | str) -> list[ExtensionItem
     return orphans
 
 
-def scan_extensions(code_cmd: str, extensions_dir: Path | str) -> list[ExtensionItem]:
+def scan_extensions(code_cmd: str, extensions_dir: Path | str, cancel: Optional[CancelToken] = None) -> list[ExtensionItem]:
     """合并返回全部已激活插件与磁盘孤儿目录。"""
-    active = list_active_extensions(code_cmd)
+    active = list_active_extensions(code_cmd, cancel=cancel)
+    check_cancel(cancel)
     orphans = find_orphan_extension_dirs(extensions_dir)
     return orphans + active
 
@@ -210,13 +228,15 @@ def uninstall_extensions(
     code_cmd: str,
     ext_ids: list[str],
     log_cb: Optional[Callable[[str], None]] = None,
+    cancel: Optional[CancelToken] = None,
 ) -> dict[str, tuple[bool, str]]:
     """批量卸载选中的 VS Code 插件。"""
     results: dict[str, tuple[bool, str]] = {}
     for ext_id in ext_ids:
+        check_cancel(cancel)
         if log_cb:
             log_cb(f"正在卸载插件：{ext_id} ...")
-        code, out, err = _run_code_cli(code_cmd, ["--uninstall-extension", ext_id], timeout=45.0)
+        code, out, err = _run_code_cli(code_cmd, ["--uninstall-extension", ext_id], timeout=45.0, cancel=cancel)
         ok = code == 0
         msg = out or err or ("卸载成功" if ok else f"退出码 {code}")
         results[ext_id] = (ok, msg)
@@ -229,13 +249,15 @@ def install_extensions(
     code_cmd: str,
     ext_ids: list[str],
     log_cb: Optional[Callable[[str], None]] = None,
+    cancel: Optional[CancelToken] = None,
 ) -> dict[str, tuple[bool, str]]:
     """批量安装指定 VS Code 插件（例如 CMake + clangd + Cortex-Debug 全家桶）。"""
     results: dict[str, tuple[bool, str]] = {}
     for ext_id in ext_ids:
+        check_cancel(cancel)
         if log_cb:
             log_cb(f"正在安装插件：{ext_id} ...")
-        code, out, err = _run_code_cli(code_cmd, ["--install-extension", ext_id], timeout=120.0)
+        code, out, err = _run_code_cli(code_cmd, ["--install-extension", ext_id], timeout=120.0, cancel=cancel)
         ok = code == 0
         msg = out or err or ("安装成功" if ok else f"退出码 {code}")
         results[ext_id] = (ok, msg)
@@ -248,11 +270,22 @@ def clean_orphan_dirs(
     extensions_dir: Path | str,
     orphan_paths: list[str],
     log_cb: Optional[Callable[[str], None]] = None,
+    cancel: Optional[CancelToken] = None,
+    profile_manifests: Optional[Iterable[Path | str]] = None,
 ) -> list[tuple[str, bool, str]]:
-    """安全删除指定的孤儿插件目录（严格校验路径位于 extensions_dir 子目录内）。"""
+    """安全删除指定的孤儿插件目录。
+
+    删除前重新扫描一次：只删除「此刻仍是孤儿」且位于 extensions_dir 直接子目录内的路径，
+    防止扫描后用户在 VS Code 里新装/切换配置文件导致误删。
+    """
     root_resolved = Path(extensions_dir).resolve()
+    still_orphan = {
+        os.path.normcase(str(Path(o.location).resolve()))
+        for o in find_orphan_extension_dirs(extensions_dir, profile_manifests=profile_manifests)
+    }
     results: list[tuple[str, bool, str]] = []
     for raw_path in orphan_paths:
+        check_cancel(cancel)
         target = Path(raw_path).resolve()
         try:
             target.relative_to(root_resolved)
@@ -263,8 +296,14 @@ def clean_orphan_dirs(
                 log_cb(f"  [SKIP] {msg}")
             continue
 
-        if target == root_resolved or not target.is_dir():
-            results.append((str(target), False, "目录不存在或为根目录"))
+        if target == root_resolved or not target.is_dir() or target.parent != root_resolved:
+            results.append((str(target), False, "目录不存在、为根目录或不是插件目录的直接子目录"))
+            continue
+        if os.path.normcase(str(target)) not in still_orphan:
+            msg = f"已跳过：{target.name} 现已被 VS Code 登记（可能刚安装或属于某个 Profile）"
+            results.append((str(target), False, msg))
+            if log_cb:
+                log_cb(f"  [SKIP] {msg}")
             continue
 
         try:
