@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
@@ -411,4 +412,265 @@ def generate_hpm_vscode_project_config(
         "clangd": str(clangd_path),
         "tasks": str(tasks_path),
         "launch": str(launch_path),
+    }
+
+
+# ----------------------------------------------------------------------
+# 老 SEGGER Embedded Studio (.emProject) 解析与方案 1（compile_commands.json + 极简 .clangd）
+# ----------------------------------------------------------------------
+@dataclass
+class SesInstallation:
+    root_dir: str
+    embuild_exe: str
+    include_dir: str
+    version: str = ""
+
+    @property
+    def display_label(self) -> str:
+        ver = f" v{self.version}" if self.version else ""
+        return f"[SES RISC-V{ver}] {self.root_dir}"
+
+
+@dataclass
+class EmProjectInfo:
+    emproject_path: str
+    project_dir: str
+    project_name: str
+    device: str
+    defines: list[str] = field(default_factory=list)
+    include_dirs: list[str] = field(default_factory=list)
+    source_files: list[str] = field(default_factory=list)
+    output_elf_rel: str = ""
+    is_andes: bool = False
+    openocd_cmdline: str = ""
+
+
+def detect_ses_installations() -> list[SesInstallation]:
+    """只读探测本机 SEGGER Embedded Studio for RISC-V 安装目录（emBuild.exe 与 include）。"""
+    roots_to_scan = [
+        Path(r"E:\SEGGER"),
+        Path(r"E:\Software\SEGGER"),
+        Path(r"C:\Program Files\SEGGER"),
+        Path(r"C:\Program Files (x86)\SEGGER"),
+        Path(r"D:\SEGGER"),
+    ]
+    found: list[SesInstallation] = []
+    seen: set[str] = set()
+    for base in roots_to_scan:
+        if not base.is_dir():
+            continue
+        try:
+            for embuild in base.rglob("emBuild.exe"):
+                ses_root = embuild.parent.parent.resolve()
+                key = os.path.normcase(str(ses_root))
+                if key in seen:
+                    continue
+                seen.add(key)
+                inc_dir = ses_root / "include"
+                m_ver = re.search(r"(\d+\.\d+[a-z]?)", ses_root.name)
+                found.append(
+                    SesInstallation(
+                        root_dir=str(ses_root),
+                        embuild_exe=str(embuild.resolve()),
+                        include_dir=str(inc_dir.resolve()) if inc_dir.is_dir() else "",
+                        version=m_ver.group(1) if m_ver else "",
+                    )
+                )
+        except OSError:
+            continue
+    # 优先 RISC-V 版
+    found.sort(key=lambda s: (0 if "risc-v" in s.root_dir.lower() else 1, s.root_dir.lower()))
+    return found
+
+
+def parse_emproject(emproject_path: Path | str, config_name: str = "Debug") -> EmProjectInfo:
+    """解析 SEGGER Embedded Studio .emProject XML，提取源码、头文件路径、宏定义与工具链特征。"""
+    emp = Path(emproject_path).resolve()
+    if not emp.is_file():
+        raise FileNotFoundError(f"未找到 .emProject 文件：{emp}")
+
+    proj_dir = emp.parent
+    tree = ET.parse(emp)
+    root = tree.getroot()  # <solution>
+
+    proj_elem = root.find("project")
+    proj_name = (proj_elem.get("Name") if proj_elem is not None else None) or root.get("Name") or emp.stem
+
+    defines: list[str] = []
+    seen_def: set[str] = set()
+    include_dirs: list[str] = []
+    seen_inc: set[str] = set()
+    device = ""
+    is_andes = False
+    openocd_cmd = ""
+
+    def _collect_cfg(cfg_elem: ET.Element) -> None:
+        nonlocal device, is_andes, openocd_cmd
+        if cfg_elem.get("target_device_name"):
+            device = cfg_elem.get("target_device_name", "")
+        if (cfg_elem.get("RISCV_TOOLCHAIN_VARIANT") or "").lower() == "andes":
+            is_andes = True
+        if cfg_elem.get("gdb_server_command_line") and not openocd_cmd:
+            openocd_cmd = cfg_elem.get("gdb_server_command_line", "")
+
+        raw_defs = cfg_elem.get("c_preprocessor_definitions") or ""
+        for tok in re.split(r"[;\s]+", raw_defs):
+            tok = tok.strip()
+            if tok and tok not in seen_def:
+                seen_def.add(tok)
+                defines.append(tok)
+
+        raw_incs = cfg_elem.get("c_user_include_directories") or ""
+        for part in raw_incs.split(";"):
+            part = part.strip().replace("\\", "/")
+            if not part or "$(" in part:
+                continue
+            resolved = (proj_dir / part).resolve()
+            norm = os.path.normcase(str(resolved))
+            if norm not in seen_inc:
+                seen_inc.add(norm)
+                include_dirs.append(str(resolved).replace("\\", "/"))
+
+    # 收集 solution 级 Common + 目标配置 (Debug/Release)
+    for cfg in root.findall("configuration"):
+        if cfg.get("Name") in ("Common", config_name):
+            _collect_cfg(cfg)
+    # 收集 project 级 Common + 目标配置
+    if proj_elem is not None:
+        for cfg in proj_elem.findall("configuration"):
+            if cfg.get("Name") in ("Common", config_name):
+                _collect_cfg(cfg)
+
+    # 递归收集全部 C/C++ 源文件
+    source_files: list[str] = []
+    seen_src: set[str] = set()
+    search_root = proj_elem if proj_elem is not None else root
+    for f_elem in search_root.findall(".//file"):
+        fname = (f_elem.get("file_name") or "").strip().replace("\\", "/")
+        if not fname or "$(" in fname:
+            continue
+        if not fname.lower().endswith((".c", ".cpp", ".cc", ".cxx")):
+            continue
+        resolved = (proj_dir / fname).resolve()
+        if not resolved.is_file():
+            continue
+        norm = os.path.normcase(str(resolved))
+        if norm not in seen_src:
+            seen_src.add(norm)
+            source_files.append(str(resolved).replace("\\", "/"))
+
+    return EmProjectInfo(
+        emproject_path=str(emp),
+        project_dir=str(proj_dir),
+        project_name=proj_name,
+        device=device or "HPM6750",
+        defines=defines,
+        include_dirs=include_dirs,
+        source_files=source_files,
+        output_elf_rel=f"Output/{config_name}/Exe/{proj_name}.elf",
+        is_andes=is_andes,
+        openocd_cmdline=openocd_cmd,
+    )
+
+
+def generate_ses_clangd_and_compile_commands(
+    emproject_path: Path | str,
+    ses_root_dir: str = "",
+    config_name: str = "Debug",
+    ensure_gitignore: bool = True,
+    backup_mgr: Optional[BackupManager] = None,
+) -> dict[str, object]:
+    """方案 1：解析 SES .emProject 生成本机 compile_commands.json + 极简 15 行 .clangd（消除红波浪线）。"""
+    info = parse_emproject(emproject_path, config_name=config_name)
+    proj_dir = Path(info.project_dir)
+
+    ses_include = ""
+    if ses_root_dir and (Path(ses_root_dir) / "include").is_dir():
+        ses_include = str((Path(ses_root_dir) / "include").resolve()).replace("\\", "/")
+    else:
+        detected = detect_ses_installations()
+        if detected and detected[0].include_dir:
+            ses_include = detected[0].include_dir.replace("\\", "/")
+
+    # 构造与真实 emBuild cc1 一致且 clangd 原生兼容的编译参数
+    base_args: list[str] = [
+        "riscv32-unknown-elf-gcc",
+        "-c",
+        "-std=gnu99",
+        "--target=riscv32-unknown-elf",
+        "-march=rv32imafdc",
+        "-mabi=ilp32d",
+        "-fno-signed-char",
+        "-D__SES_RISCV",
+        "-D__SES_VERSION=63000",
+        "-D__SEGGER_LINKER",
+        "-D__SIZEOF_WCHAR_T=4",
+        "-D__HEAP_SIZE__=0x4000",
+        "-D__NO_AEABI_ERR__",
+    ]
+    if ses_include:
+        base_args.extend(["-nostdinc", f"-isystem{ses_include}"])
+    for d in info.defines:
+        base_args.append(f"-D{d}")
+    for inc in info.include_dirs:
+        base_args.append(f"-I{inc}")
+
+    dir_posix = str(proj_dir.resolve()).replace("\\", "/")
+    entries = []
+    for src in info.source_files:
+        entries.append(
+            {
+                "directory": dir_posix,
+                "file": src,
+                "arguments": [*base_args, src],
+            }
+        )
+
+    cc_path = proj_dir / "compile_commands.json"
+    clangd_path = proj_dir / ".clangd"
+
+    if backup_mgr is not None:
+        if clangd_path.exists():
+            backup_mgr.backup_file(clangd_path, tag="ses_clangd", description="更新极简 .clangd 前备份")
+        if cc_path.exists():
+            backup_mgr.backup_file(cc_path, tag="ses_compile_commands", description="更新 compile_commands.json 前备份")
+
+    write_json_atomic(cc_path, entries, indent=2)
+
+    # 极简通用 .clangd（可提交 Git，不写死任何本机盘符）
+    clangd_text = (
+        "CompileFlags:\n"
+        "  CompilationDatabase: .\n"
+        "  Remove:\n"
+        "    - -mcpu=*\n"
+        "    - -mext-dsp\n"
+        "    - -march=rv32gcxv5\n"
+        "---\n"
+        "If:\n"
+        "  PathMatch: (sdk_support|SDK_Support)/.*\n"
+        "Diagnostics:\n"
+        '  Suppress: "*"\n'
+    )
+    clangd_path.write_text(clangd_text, encoding="utf-8")
+
+    # 自动把 compile_commands.json 加入同目录 .gitignore（避免把本机绝对路径提交进仓库）
+    gitignore_updated = False
+    if ensure_gitignore:
+        gi_path = proj_dir / ".gitignore"
+        existing_gi = gi_path.read_text(encoding="utf-8", errors="ignore") if gi_path.is_file() else ""
+        lines = [ln.strip() for ln in existing_gi.splitlines()]
+        if "compile_commands.json" not in lines:
+            prefix = "" if (not existing_gi or existing_gi.endswith("\n")) else "\n"
+            gi_path.write_text(existing_gi + prefix + "compile_commands.json\n", encoding="utf-8")
+            gitignore_updated = True
+
+    return {
+        "compile_commands": str(cc_path),
+        "clangd": str(clangd_path),
+        "source_count": len(entries),
+        "include_count": len(info.include_dirs),
+        "define_count": len(info.defines),
+        "ses_include": ses_include,
+        "gitignore_updated": gitignore_updated,
+        "info": info,
     }

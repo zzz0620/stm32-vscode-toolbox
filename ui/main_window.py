@@ -78,8 +78,11 @@ from core.hpm_support import (
     HPM_CHIP_CATALOG,
     HPM_PROBES,
     HpmSdkInstallation,
+    SesInstallation,
     detect_hpm_sdks,
+    detect_ses_installations,
     generate_hpm_vscode_project_config,
+    generate_ses_clangd_and_compile_commands,
     inspect_hpm_sdk_dir,
 )
 from core.project_migrator import (
@@ -2476,6 +2479,47 @@ class MainWindow(QMainWindow):
         hpm_tip.setStyleSheet("color: #57606A;")
         hpm_tip.setWordWrap(True)
         layout.addWidget(hpm_tip)
+
+        # 下半区：老 SES .emProject 方案 1（compile_commands.json + 极简 .clangd，彻底消除红波浪线）
+        ses_box = QGroupBox("老 SES (.emProject) 零红线接管（方案 1：生成本机 compile_commands.json + 极简 .clangd）")
+        sgrid = QGridLayout(ses_box)
+        ses_desc = QLabel(
+            "适用场景：已有 SEGGER Embedded Studio 工程（如 rm2025_hpm/core0.emProject），自动提取全部源码/宏/头文件与本机 SES 标准库，"
+            "生成 compile_commands.json（自动加入 .gitignore 不污染 Git）和 11 行通用 .clangd，消除编辑器假红线。"
+        )
+        ses_desc.setStyleSheet("color: #57606A;")
+        ses_desc.setWordWrap(True)
+
+        self.ed_ses_emproj = QLineEdit()
+        self.ed_ses_emproj.setPlaceholderText("选择旧 SES 工程文件（如 core0.emProject）")
+        btn_pick_emp = QPushButton("选择 .emProject...")
+        btn_pick_emp.clicked.connect(self._browse_ses_emproject)
+
+        self.cb_ses_inst = QComboBox()
+        self.cb_ses_inst.setEditable(True)
+        for inst in detect_ses_installations():
+            self.cb_ses_inst.addItem(inst.display_label, userData=inst.root_dir)
+        if self.cb_ses_inst.count() == 0:
+            self.cb_ses_inst.addItem("自动探测 / 可手填 SES 安装根目录", userData="")
+
+        self.cb_ses_cfg = QComboBox()
+        self.cb_ses_cfg.addItems(["Debug", "Release"])
+
+        btn_gen_ses_cc = QPushButton("一键生成 compile_commands.json + 极简 .clangd（自动更新 .gitignore）")
+        btn_gen_ses_cc.setObjectName("PrimaryBtn")
+        btn_gen_ses_cc.clicked.connect(self._apply_ses_plan1_action)
+
+        sgrid.addWidget(ses_desc, 0, 0, 1, 3)
+        sgrid.addWidget(QLabel(".emProject 文件："), 1, 0)
+        sgrid.addWidget(self.ed_ses_emproj, 1, 1)
+        sgrid.addWidget(btn_pick_emp, 1, 2)
+        sgrid.addWidget(QLabel("本机 SES 目录："), 2, 0)
+        sgrid.addWidget(self.cb_ses_inst, 2, 1)
+        sgrid.addWidget(self.cb_ses_cfg, 2, 2)
+        sgrid.addWidget(btn_gen_ses_cc, 3, 0, 1, 3, alignment=Qt.AlignmentFlag.AlignLeft)
+        sgrid.setColumnStretch(1, 1)
+        layout.addWidget(ses_box)
+
         layout.addStretch()
         return w
 
@@ -2526,6 +2570,48 @@ class MainWindow(QMainWindow):
         chosen = QFileDialog.getExistingDirectory(self, "选择 HPM 工程目录", r"E:\Tools\hpm_sdk_env\hpm_sdk\samples")
         if chosen:
             self.ed_hpm_proj_dir.setText(chosen)
+
+    def _browse_ses_emproject(self) -> None:
+        chosen, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择 SEGGER Embedded Studio 工程文件",
+            r"E:\W.PIE-project",
+            "SES Project (*.emProject)",
+        )
+        if chosen:
+            self.ed_ses_emproj.setText(chosen)
+
+    def _apply_ses_plan1_action(self) -> None:
+        emp = self.ed_ses_emproj.text().strip()
+        if not emp or not Path(emp).is_file():
+            QMessageBox.warning(self, "提示", "请先选择有效的 .emProject 文件。")
+            return
+        ses_data = self.cb_ses_inst.currentData()
+        ses_root = str(ses_data) if ses_data else self.cb_ses_inst.currentText().strip()
+        if not Path(ses_root).is_dir():
+            ses_root = ""
+        cfg_name = self.cb_ses_cfg.currentText().strip() or "Debug"
+        try:
+            res = generate_ses_clangd_and_compile_commands(
+                emproject_path=emp,
+                ses_root_dir=ses_root,
+                config_name=cfg_name,
+                ensure_gitignore=True,
+                backup_mgr=self.backup_mgr,
+            )
+            self._refresh_snapshots_table()
+            msg = (
+                f"方案 1 生成完成：\n"
+                f"- compile_commands.json：{res['compile_commands']}（{res['source_count']} 个源文件 / {res['include_count']} 个头目录 / {res['define_count']} 个宏）\n"
+                f"- 极简 .clangd：{res['clangd']}\n"
+                f"- SES 标准库头文件：{res['ses_include'] or '未检测到'}\n"
+                f"- .gitignore：{'已自动追加 compile_commands.json' if res['gitignore_updated'] else '已包含 ignore 规则'}\n\n"
+                "提示：回到 VS Code 按 Ctrl+Shift+P 运行「clangd: Restart language server」即可消除假红线。"
+            )
+            self.append_log(f"SES 方案 1 完成：{res['compile_commands']} ({res['source_count']} 源码)")
+            QMessageBox.information(self, "生成完成", msg)
+        except Exception as exc:
+            QMessageBox.warning(self, "生成失败", str(exc))
 
     def _apply_hpm_vscode_config(self) -> None:
         sdk = self._selected_hpm_sdk()

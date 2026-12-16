@@ -1,4 +1,4 @@
-# STM32 & HPM6750 VS Code Toolbox (V1.3)
+# STM32 & HPM6750 VS Code Toolbox (V1.4)
 
 面向 STM32 与先楫 HPM6750 等 RISC-V 开发者/机器人战队的桌面配置与迁移工具（Python 3.13 + PySide6），用于在 5 分钟内完成「VS Code + CMake + GCC + Ninja + clangd + OpenOCD + 调试器」开发环境部署、旧 Keil 迁移以及 HPM6750 替代 SEGGER Embedded Studio 配置。
 
@@ -28,7 +28,9 @@
    - **CubeMX CMake 一键配置**：内置 **工程 6 项健康状态体检**；自动识别 **FreeRTOS** 与 **SEGGER RTT** 并支持一键在 `launch.json` 开启 `"rtos": "FreeRTOS"` 线程/栈水位视图与 `rttConfig` 高速日志；自动扫描 `User/` 写入 `CMakeLists.txt`、生成 `.clangd`（含 `Drivers/.*` 假报错屏蔽）与 `.vscode/tasks.json` / `launch.json`（含 `liveWatch` + SVD）。
    - **Flash/RAM 占用与 H7 审计（兼容 ARM & RISC-V `.elf`）**：展示 `FLASH / DTCMRAM / AXI_SRAM / RAM_D2 / RAM_D3` 各区占用率进度条 + **Top 25 最大函数/全局变量排行**；附 H7 `.ram_d2` 一键补入与 DTCMRAM DMA 风险审计。
    - **独立固件一键烧录与芯片急救**：支持 STM32 与 HPM 双平台直接烧录 `.elf` / `.hex` / `.bin`，提供 **Connect Under Reset（复位连接探测）**、**全片擦除救砖（Mass Erase）** 与 **读取芯片 Flash/ID 信息**。
-   - **先楫 HPM6750 等 RISC-V VS Code 配置（替代 SES）**：自动探测并自由切换多套 `sdk_env`（支持在页 3 直接下载官方 `hpmicro/sdk_env` 至 `E:\Tools\hpm_sdk_env`），一键为 HPM 工程生成独立隔离的 `.vscode/settings.json` / `.clangd` / `tasks.json` / `launch.json`（CDT GDB + 先楫 OpenOCD），不污染 STM32 全局配置。
+   - **先楫 HPM6750 等 RISC-V VS Code 配置（替代 SES）**：
+     - 新 CMake 工程：自动探测并自由切换多套 `sdk_env`（支持在页 3 直接下载官方 `hpmicro/sdk_env` 至 `E:\Tools\hpm_sdk_env`），一键生成工程级独立 `.vscode/settings.json` / `.clangd` / `tasks.json` / `launch.json`（CDT GDB + 先楫 OpenOCD）；
+     - 老 SES `.emProject` 工程（方案 1 零红线接管）：解析 `.emProject` XML 提取全部源码、头文件、宏与本机 SES 标准库，一键生成本机 `compile_commands.json`（自动追加 `.gitignore` 不污染 Git）与 11 行通用 `.clangd`，彻底消除假红线。
    - **旧 Keil `.uvprojx` 解析与迁移**：清晰对比模式 A（零侵入 `.clangd`）与模式 B（迁入 CubeMX CMake，不硬转 `.sct` 与启动汇编）。
 
 6. **备份回滚与实时日志**

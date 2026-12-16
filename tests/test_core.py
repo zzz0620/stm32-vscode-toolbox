@@ -37,7 +37,13 @@ from core.extensions import (
     compute_extensions_summary,
     find_orphan_extension_dirs,
 )
-from core.hpm_support import detect_hpm_sdks, generate_hpm_vscode_project_config
+from core.hpm_support import (
+    detect_hpm_sdks,
+    detect_ses_installations,
+    generate_hpm_vscode_project_config,
+    generate_ses_clangd_and_compile_commands,
+    parse_emproject,
+)
 from core.project_migrator import (
     analyze_elf_dma_risks,
     analyze_elf_memory_usage,
@@ -478,6 +484,46 @@ class TestRealSamplesIsolated(unittest.TestCase):
             self.assertIn("--target=riscv32-unknown-elf", Path(files["clangd"]).read_text(encoding="utf-8"))
             launch_obj = json.loads(Path(files["launch"]).read_text(encoding="utf-8"))
             self.assertEqual(launch_obj["configurations"][0]["type"], "gdbtarget")
+
+    def test_ses_emproject_parse_and_plan1_generation(self) -> None:
+        sample_emp = Path(r"E:\W.PIE-project\RM\rm2027---sentry\rm2025_hpm\core0.emProject")
+        if not sample_emp.is_file():
+            self.skipTest("样本 SES 工程 core0.emProject 不存在")
+
+        info = parse_emproject(sample_emp)
+        self.assertEqual(info.project_name, "core0")
+        self.assertTrue(info.is_andes)
+        self.assertGreater(len(info.source_files), 50)
+        self.assertGreater(len(info.include_dirs), 20)
+        self.assertIn("CONFIG_FREERTOS=1", info.defines)
+
+        # 在临时目录隔离测试方案 1 生成，不触碰真实工程
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            fake_proj = tmp / "fake_ses"
+            fake_proj.mkdir()
+            (fake_proj / "main.c").write_text("int main(void){return 0;}\n", encoding="utf-8")
+            (fake_proj / "inc").mkdir()
+            emp_file = fake_proj / "demo.emProject"
+            emp_file.write_text(
+                '<!DOCTYPE CrossStudio_Project_File>\n'
+                '<solution Name="demo" version="2">\n'
+                '  <configuration Name="Common" c_preprocessor_definitions="FLASH_XIP=1;TEST_MACRO=2;" />\n'
+                '  <project Name="demo">\n'
+                '    <configuration Name="Common" c_user_include_directories="inc" target_device_name="HPM6750xVMx" />\n'
+                '    <folder Name="src"><file file_name="main.c" /></folder>\n'
+                '  </project>\n'
+                '</solution>\n',
+                encoding="utf-8",
+            )
+            mgr = BackupManager(tmp / "backups")
+            res = generate_ses_clangd_and_compile_commands(emp_file, ensure_gitignore=True, backup_mgr=mgr)
+            cc = json.loads(Path(res["compile_commands"]).read_text(encoding="utf-8"))
+            self.assertEqual(len(cc), 1)
+            self.assertIn("-D__SES_RISCV", cc[0]["arguments"])
+            self.assertIn("-DFLASH_XIP=1", cc[0]["arguments"])
+            self.assertIn("CompilationDatabase: .", Path(res["clangd"]).read_text(encoding="utf-8"))
+            self.assertIn("compile_commands.json", (fake_proj / ".gitignore").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
