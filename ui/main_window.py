@@ -2470,7 +2470,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(btn_gen_hpm, alignment=Qt.AlignmentFlag.AlignLeft)
 
         hpm_tip = QLabel(
-            "调试提示：RISC-V 芯片不使用 cortex-debug；推荐在 VS Code 安装插件 eclipse-cdt.gdb-debug（CDT GDB Debug Adapter），"
+            "调试提示：RISC-V 芯片不使用 cortex-debug；推荐在 VS Code 安装插件 eclipse-cdt.cdt-gdb-vscode（CDT GDB Debug Adapter），"
             "安装后按 F5 即可通过生成的 launch.json 连上先楫 OpenOCD 单步断点调试。"
         )
         hpm_tip.setStyleSheet("color: #57606A;")
