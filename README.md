@@ -1,4 +1,4 @@
-# STM32 VS Code Toolbox (V1.0)
+# STM32 VS Code Toolbox (V1.1)
 
 面向 STM32 开发者与机器人战队的桌面配置与迁移工具（Python 3.13 + PySide6），用于在 5 分钟内完成「VS Code + CMake + Arm GNU GCC + Ninja + clangd + OpenOCD + Cortex-Debug」开发环境部署及旧 Keil 工程迁移。
 
@@ -17,7 +17,7 @@
    - 自定义安装根目录（默认 `E:\Tools\`，不硬编码 C 盘），支持代理开关与实时进度下载解压 `xPack OpenOCD 0.12`、`clangd`、`Ninja`、`CMake`、`Arm GNU Toolchain`。
    - 支持一键前置写入当前用户 `User PATH`（自动备份原值、绝不删除已有路径、绝不修改 `Machine PATH`）。
    - **免 Keil 独立 `.svd` 芯片库**：从开源 `cmsis-svd-data` 拉取各型号 `.svd` 保存到 `<根目录>\svd\`。
-   - **Keil Pack 镜像离线安装**：从 Arm 官方 GitHub `Open-CMSIS-Pack` 拉取 `.pack` 并调用 `cpackget.exe add --agree-embedded-license` 离线安装。
+   - **Keil Pack 镜像离线安装（27 项官方 Pack + 多 Keil 实例探测）**：覆盖 STM32 全系列 22 个家族（F0/F1/F2/F3/F4/F7/G0/G4/H5/H7/H7RS/C0/N6/L0/L1/L4/L5/U0/U5/WB/WBA/WL）及 ARM CMSIS 6 / DSP / FreeRTOS / Compiler / Driver；支持无代理国内镜像自动回退；自动只读探测本机所有 Keil（区分 `MDK-ARM` / `C51` / `C251` / `C166` 与真实 `RTEPATH`），下载后可勾选“仅下载 `.pack`”或“自动安装配置到选中的 Keil MDK-ARM”，也支持将本地已有 `.pack` 一键导入目标 Keil。
 
 4. **体感配置、快捷键与战队预设**
    - JSONC 容错合并写入 `settings.json`（兼容注释与尾随逗号，严格保留全部无关原有字段），支持 `clangd`、`CMake + Ninja`、`Cortex-Debug`、`material-icon-theme`、编码防乱码、丝滑滚动/光标、彩色括号、`stickyScroll`。

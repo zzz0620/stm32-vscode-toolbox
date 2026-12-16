@@ -15,8 +15,19 @@ import unittest
 from pathlib import Path
 
 from core.backup import BackupManager, parse_jsonc, read_jsonc_file
-from core.downloader import build_prepended_user_path, expand_download_candidates, prepend_dirs_to_user_path
-from core.env_scanner import inspect_openocd_integrity, scan_environment
+from core.downloader import (
+    KEIL_PACK_REPOS,
+    build_prepended_user_path,
+    expand_download_candidates,
+    install_keil_pack_to_keil,
+    prepend_dirs_to_user_path,
+)
+from core.env_scanner import (
+    KeilInstallation,
+    detect_keil_installations,
+    inspect_openocd_integrity,
+    scan_environment,
+)
 from core.extensions import classify_extension, clean_orphan_dirs, find_orphan_extension_dirs
 from core.project_migrator import (
     analyze_elf_dma_risks,
@@ -215,6 +226,32 @@ class TestLocalReadonlyEnvironment(unittest.TestCase):
                 self.assertEqual(st, "conflict")
                 self.assertEqual(tool_map["openocd"].status, "conflict")
                 break
+
+    def test_keil_multi_instance_detection_and_pack_catalog(self) -> None:
+        self.assertGreaterEqual(len(KEIL_PACK_REPOS), 25)
+        for name, meta in KEIL_PACK_REPOS.items():
+            self.assertTrue(meta.get("fallback_url"), f"{name} 必须配置 fallback_url")
+            self.assertTrue(meta.get("category"), f"{name} 必须配置 category")
+
+        installs = detect_keil_installations()
+        types = {i.product_type for i in installs}
+        if Path(r"E:\Keil_v5\MDK\TOOLS.INI").is_file():
+            self.assertIn("MDK-ARM", types)
+            mdk = next(i for i in installs if i.product_type == "MDK-ARM")
+            self.assertTrue(mdk.supports_arm_pack)
+            self.assertTrue(bool(mdk.rte_path))
+        if Path(r"E:\Keil_v5\TOOLS.INI").is_file():
+            self.assertIn("C251", types)
+            c251 = next(i for i in installs if i.product_type == "C251")
+            self.assertFalse(c251.supports_arm_pack)
+
+        # 验证误将 ARM .pack 配置给 C251 时被严格拦截
+        with tempfile.TemporaryDirectory() as td:
+            fake_pack = Path(td) / "dummy.pack"
+            fake_pack.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+            fake_c251 = KeilInstallation(product_type="C251", root_dir=td, supports_arm_pack=False)
+            with self.assertRaises(ValueError):
+                install_keil_pack_to_keil(fake_pack, keil_install=fake_c251)
 
 
 class TestRealSamplesIsolated(unittest.TestCase):

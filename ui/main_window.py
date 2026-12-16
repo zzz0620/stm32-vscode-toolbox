@@ -43,17 +43,22 @@ from PySide6.QtWidgets import (
 from core import __version__
 from core.backup import BackupManager
 from core.downloader import (
+    KEIL_PACK_CATEGORIES,
     KEIL_PACK_REPOS,
     SVD_CATALOG,
     TOOLCHAIN_CATALOG,
     download_and_install_keil_pack,
     download_and_install_tool,
     download_svd_file,
+    install_keil_pack_to_keil,
     prepend_dirs_to_user_path,
     set_user_path_via_dotnet,
 )
 from core.env_scanner import (
     EnvironmentReport,
+    KeilInstallation,
+    detect_keil_installations,
+    inspect_keil_directory,
     scan_environment,
     test_openocd_handshake,
 )
@@ -289,6 +294,7 @@ class MainWindow(QMainWindow):
         self.backup_mgr = BackupManager(self.app_dir / "backups")
 
         self.env_report: Optional[EnvironmentReport] = None
+        self.keil_installations: list[KeilInstallation] = []
         self.ext_items: list[ExtensionItem] = []
         self.parsed_uvprojx: Optional[UvprojxInfo] = None
         self.installed_tool_bins: dict[str, str] = {}
@@ -580,10 +586,8 @@ class MainWindow(QMainWindow):
             f"settings.json: {report.vscode.settings_json} | keybindings.json: {report.vscode.keybindings_json}"
         )
 
-        if report.keil.found:
-            self.lbl_keil_info.setText(
-                f"{report.keil.mdk_root} | cpackget: {report.keil.cpackget_exe or '未找到'} | Packs: {report.keil.packs_dir}"
-            )
+        if report.keil.installations:
+            self.lbl_keil_info.setText(report.keil.note)
         else:
             self.lbl_keil_info.setText(report.keil.note)
 
@@ -657,8 +661,7 @@ class MainWindow(QMainWindow):
             if not self.ed_cfg_arm_bin.text().strip():
                 self.ed_cfg_arm_bin.setText(gcc_bin)
 
-        if report.keil.cpackget_exe:
-            self.ed_cpackget_path.setText(report.keil.cpackget_exe)
+        self._populate_keil_installations(report.keil.installations)
 
         # 按检测到的首个下载器设置默认接口
         if report.probes:
@@ -981,19 +984,52 @@ class MainWindow(QMainWindow):
         svd_layout.addRow("状态：", self.lbl_svd_status)
         bottom_row.addWidget(svd_box, stretch=1)
 
-        pack_box = QGroupBox("Keil Pack 镜像离线安装（绕过 keilpack.azureedge.net 超时）")
+        pack_box = QGroupBox(f"Keil Pack 镜像离线安装（共 {len(KEIL_PACK_REPOS)} 项，支持无代理加速与按需配置到 Keil）")
         pack_layout = QFormLayout(pack_box)
+
+        cat_row = QHBoxLayout()
+        self.cb_pack_category = QComboBox()
+        self.cb_pack_category.addItems(KEIL_PACK_CATEGORIES)
+        self.cb_pack_category.currentTextChanged.connect(self._filter_pack_list)
         self.cb_pack_family = QComboBox()
-        self.cb_pack_family.addItems(list(KEIL_PACK_REPOS.keys()))
-        self.ed_cpackget_path = QLineEdit()
-        self.ed_cpackget_path.setPlaceholderText("自动填充 Keil cpackget.exe（如无则仅下载 .pack）")
-        self.btn_dl_pack = QPushButton("从 Arm GitHub 拉取并 cpackget 离线安装")
+        cat_row.addWidget(self.cb_pack_category, stretch=1)
+        cat_row.addWidget(self.cb_pack_family, stretch=2)
+
+        keil_row = QHBoxLayout()
+        self.cb_keil_instance = QComboBox()
+        self.cb_keil_instance.currentIndexChanged.connect(self._on_keil_instance_changed)
+        btn_rescan_keil = QPushButton("重新探测")
+        btn_rescan_keil.clicked.connect(self._rescan_keil_instances_action)
+        btn_add_keil_dir = QPushButton("选目录...")
+        btn_add_keil_dir.clicked.connect(self._browse_keil_directory_action)
+        keil_row.addWidget(self.cb_keil_instance, stretch=1)
+        keil_row.addWidget(btn_rescan_keil)
+        keil_row.addWidget(btn_add_keil_dir)
+
+        self.lbl_keil_target_detail = QLabel("待探测本机 Keil 实例...")
+        self.lbl_keil_target_detail.setWordWrap(True)
+        self.lbl_keil_target_detail.setStyleSheet("color: #57606A;")
+
+        self.chk_install_to_keil = QCheckBox("下载完成后自动安装并配置到上方选中的 Keil MDK-ARM")
+        self.chk_install_to_keil.setChecked(True)
+
+        pack_btn_row = QHBoxLayout()
+        self.btn_dl_pack = QPushButton("下载 Pack（按勾选决定是否配置到 Keil）")
         self.btn_dl_pack.setObjectName("PrimaryBtn")
         self.btn_dl_pack.clicked.connect(self._download_keil_pack_action)
-        pack_layout.addRow("STM32 系列：", self.cb_pack_family)
-        pack_layout.addRow("cpackget.exe：", self.ed_cpackget_path)
-        pack_layout.addRow("", self.btn_dl_pack)
-        bottom_row.addWidget(pack_box, stretch=1)
+        self.btn_install_local_pack = QPushButton("将本地 .pack 配置到所选 Keil...")
+        self.btn_install_local_pack.clicked.connect(self._install_local_pack_action)
+        pack_btn_row.addWidget(self.btn_dl_pack)
+        pack_btn_row.addWidget(self.btn_install_local_pack)
+
+        pack_layout.addRow("Pack 分类/型号：", cat_row)
+        pack_layout.addRow("目标 Keil 实例：", keil_row)
+        pack_layout.addRow("实例详情：", self.lbl_keil_target_detail)
+        pack_layout.addRow("", self.chk_install_to_keil)
+        pack_layout.addRow("", pack_btn_row)
+        bottom_row.addWidget(pack_box, stretch=2)
+
+        self._filter_pack_list("全部")
 
         layout.addLayout(bottom_row)
         layout.addStretch()
@@ -1135,10 +1171,98 @@ class MainWindow(QMainWindow):
             on_progress=self._on_download_progress,
         )
 
+    def _filter_pack_list(self, category: str) -> None:
+        self.cb_pack_family.clear()
+        for key, meta in KEIL_PACK_REPOS.items():
+            if category == "全部" or meta.get("category") == category:
+                label = f"{key} — {meta.get('desc', '')}"
+                self.cb_pack_family.addItem(label, userData=key)
+
+    def _populate_keil_installations(self, installations: list[KeilInstallation]) -> None:
+        self.keil_installations = list(installations)
+        self.cb_keil_instance.blockSignals(True)
+        self.cb_keil_instance.clear()
+        if not self.keil_installations:
+            self.cb_keil_instance.addItem("未探测到本机 Keil（可仅下载 .pack 或手动选目录）", userData=None)
+        else:
+            for inst in self.keil_installations:
+                self.cb_keil_instance.addItem(inst.display_label, userData=inst)
+        self.cb_keil_instance.blockSignals(False)
+        self._on_keil_instance_changed(self.cb_keil_instance.currentIndex())
+
+    def _selected_keil_installation(self) -> Optional[KeilInstallation]:
+        data = self.cb_keil_instance.currentData()
+        return data if isinstance(data, KeilInstallation) else None
+
+    def _on_keil_instance_changed(self, _index: int) -> None:
+        inst = self._selected_keil_installation()
+        if inst is None:
+            self.lbl_keil_target_detail.setStyleSheet("color: #57606A;")
+            self.lbl_keil_target_detail.setText("未选中 Keil 实例：可取消下方勾选仅下载 .pack，或点击“选目录...”指定 MDK-ARM。")
+            return
+        if not inst.supports_arm_pack:
+            self.lbl_keil_target_detail.setStyleSheet("color: #CF222E;")
+            self.lbl_keil_target_detail.setText(
+                f"{inst.product_type} ({inst.root_dir}) 仅用于 8051/251/166，不支持安装 ARM CMSIS .pack；"
+                "如需配置到 Keil 请切换到 MDK-ARM 实例，或取消勾选仅下载离线包。"
+            )
+            return
+        self.lbl_keil_target_detail.setStyleSheet("color: #1A7F37;")
+        installer_info = inst.cpackget_exe or inst.pack_unzip_exe or "未检测到 cpackget/PackUnzip（需手动双击导入）"
+        self.lbl_keil_target_detail.setText(f"Packs 目录：{inst.rte_path} | 安装器：{installer_info}")
+
+    def _rescan_keil_instances_action(self) -> None:
+        def _done(items: list[KeilInstallation]) -> None:
+            self._populate_keil_installations(items)
+            self.append_log(f"Keil 多实例探测完成：共发现 {len(items)} 个实例。")
+            for it in items:
+                self.append_log(f"  - {it.display_label}")
+
+        self._start_worker("探测本机所有 Keil 实例", detect_keil_installations, _done)
+
+    def _browse_keil_directory_action(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(self, "选择 Keil 安装根目录（含 TOOLS.INI / UV4）", "E:\\")
+        if not chosen:
+            return
+        found = inspect_keil_directory(chosen, source="Manual")
+        if not found:
+            QMessageBox.warning(self, "未识别到 Keil", f"在 {chosen} 中未找到 TOOLS.INI / ARM / C51 / C251 目录结构。")
+            return
+        existing_keys = {(os.path.normcase(x.root_dir), x.product_type) for x in self.keil_installations}
+        merged = list(self.keil_installations)
+        for item in found:
+            k = (os.path.normcase(item.root_dir), item.product_type)
+            if k not in existing_keys:
+                merged.insert(0, item)
+                existing_keys.add(k)
+        self._populate_keil_installations(merged)
+        self.append_log(f"已手动添加 Keil 目录：{chosen}（识别 {len(found)} 个产品）")
+
     def _download_keil_pack_action(self) -> None:
-        family = self.cb_pack_family.currentText().strip()
+        family = self.cb_pack_family.currentData()
+        if not family:
+            return
         install_root = self.ed_install_root.text().strip() or r"E:\Tools"
-        cpackget = self.ed_cpackget_path.text().strip()
+        install_to_keil = self.chk_install_to_keil.isChecked()
+        keil_inst = self._selected_keil_installation()
+        if install_to_keil:
+            if keil_inst is None:
+                QMessageBox.warning(
+                    self,
+                    "未选中 Keil MDK-ARM",
+                    "已勾选“自动配置到 Keil”，但当前未选中可用 MDK-ARM 实例。\n"
+                    "请先点击“重新探测”/“选目录...”，或取消勾选以仅下载 .pack 离线包。",
+                )
+                return
+            if not keil_inst.supports_arm_pack:
+                QMessageBox.warning(
+                    self,
+                    "Keil 类型不匹配",
+                    f"当前选中的是 {keil_inst.product_type} ({keil_inst.root_dir})，不支持安装 ARM .pack。\n"
+                    "请切换为 MDK-ARM 实例，或取消勾选以仅下载离线包。",
+                )
+                return
+
         proxy = self._current_proxy_url()
         worker_ref: dict[str, WorkerThread] = {}
 
@@ -1146,10 +1270,11 @@ class MainWindow(QMainWindow):
             return download_and_install_keil_pack(
                 pack_family=family,
                 install_root=install_root,
-                cpackget_exe=cpackget,
                 proxy_url=proxy,
                 progress_cb=lambda d, t, s: worker_ref["w"].progress_signal.emit(d, t, s),
                 log_cb=lambda m: worker_ref["w"].log_signal.emit(m),
+                install_to_keil=install_to_keil,
+                keil_install=keil_inst,
             )
 
         def _done(res) -> None:
@@ -1158,11 +1283,41 @@ class MainWindow(QMainWindow):
             self.dl_progress.setValue(100)
             QMessageBox.information(self, "Keil Pack 完成", f"包路径：{pack_path}\n\n{msg}")
 
+        action_label = f"下载并配置 {family} 到 Keil" if install_to_keil else f"仅下载离线包 {family}"
         worker_ref["w"] = self._start_worker(
-            f"下载并离线安装 {family}",
+            action_label,
             _task,
             _done,
             on_progress=self._on_download_progress,
+        )
+
+    def _install_local_pack_action(self) -> None:
+        keil_inst = self._selected_keil_installation()
+        if keil_inst is None or not keil_inst.supports_arm_pack:
+            QMessageBox.warning(self, "提示", "请先在上方下拉框选择一个支持 ARM Pack 的 Keil MDK-ARM 实例。")
+            return
+        packs_dir = Path(self.ed_install_root.text().strip() or r"E:\Tools") / "packs"
+        start_dir = str(packs_dir) if packs_dir.is_dir() else str(self.ed_install_root.text().strip() or "E:\\")
+        pack_file, _ = QFileDialog.getOpenFileName(self, "选择本地 .pack 离线包", start_dir, "CMSIS Pack (*.pack)")
+        if not pack_file:
+            return
+
+        worker_ref: dict[str, WorkerThread] = {}
+
+        def _task():
+            return install_keil_pack_to_keil(
+                pack_path=pack_file,
+                keil_install=keil_inst,
+                log_cb=lambda m: worker_ref["w"].log_signal.emit(m),
+            )
+
+        def _done(msg: str) -> None:
+            QMessageBox.information(self, "配置到 Keil 完成", f"目标 Keil：{keil_inst.display_label}\n\n{msg}")
+
+        worker_ref["w"] = self._start_worker(
+            f"将 {Path(pack_file).name} 配置到 Keil",
+            _task,
+            _done,
         )
 
     # ------------------------------------------------------------------

@@ -76,12 +76,34 @@ class VSCodePaths:
 
 
 @dataclass
+class KeilInstallation:
+    product_type: str  # "MDK-ARM" | "C51" | "C251" | "C166"
+    root_dir: str
+    version: str = ""
+    supports_arm_pack: bool = False
+    rte_path: str = ""
+    cpackget_exe: str = ""
+    pack_unzip_exe: str = ""
+    uv4_exe: str = ""
+    source: str = "Local Scan"
+
+    @property
+    def display_label(self) -> str:
+        ver = f" {self.version}" if self.version else ""
+        if not self.supports_arm_pack:
+            return f"[{self.product_type}{ver}] {self.root_dir}（不支持 ARM Pack）"
+        tool_tag = "cpackget 就绪" if self.cpackget_exe else ("PackUnzip 可用" if self.pack_unzip_exe else "需手动导入")
+        return f"[{self.product_type}{ver}] {self.root_dir}（{tool_tag}）"
+
+
+@dataclass
 class KeilInfo:
     found: bool
     mdk_root: str = ""
     cpackget_exe: str = ""
     packs_dir: str = ""
     note: str = ""
+    installations: list[KeilInstallation] = field(default_factory=list)
 
 
 @dataclass
@@ -240,39 +262,202 @@ def detect_vscode() -> VSCodePaths:
     )
 
 
-def detect_keil() -> KeilInfo:
-    """检测 Keil MDK-ARM 安装路径、cpackget.exe 与 Arm Packs 目录（区分 C251）。"""
-    local_appdata = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local"))
-    packs_candidates = [
-        local_appdata / "Arm" / "Packs",
-        Path(r"E:\Keil_v5\MDK\ARM\PACK"),
-        Path(r"C:\Keil_v5\ARM\PACK"),
-    ]
-    packs_dir = next((str(p) for p in packs_candidates if p.is_dir()), str(packs_candidates[0]))
+def _parse_keil_tools_ini(ini_path: Path) -> dict[str, dict[str, str]]:
+    """安全只读解析 Keil TOOLS.INI（跳过任何 LIC* 授权行，仅提取路径、版本与段结构）。"""
+    sections: dict[str, dict[str, str]] = {}
+    current = ""
+    try:
+        lines = ini_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return sections
 
-    mdk_candidates = [
-        Path(r"E:\Keil_v5\MDK"),
-        Path(r"C:\Keil_v5"),
-        Path(r"D:\Keil_v5"),
-        Path(r"E:\Keil_v5"),
-    ]
-    for root in mdk_candidates:
-        cpackget = root / "ARM" / "cmsis-toolbox" / "bin" / "cpackget.exe"
-        uv4 = root / "UV4" / "UV4.exe"
-        arm_dir = root / "ARM"
-        if arm_dir.is_dir() and (cpackget.is_file() or uv4.is_file()):
-            return KeilInfo(
-                found=True,
-                mdk_root=str(root),
-                cpackget_exe=str(cpackget) if cpackget.is_file() else "",
-                packs_dir=packs_dir,
-                note="已定位 MDK-ARM" if cpackget.is_file() else "找到 MDK-ARM，但未发现 cpackget.exe",
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith(";") or line.startswith("#"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            current = line[1:-1].strip().upper()
+            sections.setdefault(current, {})
+            continue
+        if "=" in line and current:
+            k, v = line.split("=", 1)
+            key_up = k.strip().upper()
+            # 严格跳过授权密钥相关字段
+            if key_up.startswith("LIC"):
+                continue
+            sections[current][key_up] = v.strip().strip('"')
+    return sections
+
+
+def inspect_keil_directory(root_dir: Path | str, source: str = "Manual") -> list[KeilInstallation]:
+    """根据指定 Keil 根目录解析其包含的一个或多个 Keil 产品实例（MDK-ARM / C51 / C251 / C166）。"""
+    root = Path(root_dir)
+    if not root.is_dir():
+        return []
+
+    local_appdata = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local"))
+    default_packs = str(local_appdata / "Arm" / "Packs")
+
+    ini_path = root / "TOOLS.INI"
+    sections = _parse_keil_tools_ini(ini_path) if ini_path.is_file() else {}
+    uv2 = sections.get("UV2", {})
+    rte_path = uv2.get("RTEPATH", "").strip()
+    cmsis_toolbox = uv2.get("CMSIS_TOOLBOX", "").strip()
+
+    uv4_path = root / "UV4" / "UV4.exe"
+    pack_unzip_path = root / "UV4" / "PackUnzip.exe"
+    uv4_str = str(uv4_path) if uv4_path.is_file() else ""
+    pack_unzip_str = str(pack_unzip_path) if pack_unzip_path.is_file() else ""
+
+    results: list[KeilInstallation] = []
+
+    # 1. MDK-ARM
+    has_arm_section = "ARM" in sections or "ARMADS" in sections
+    has_arm_dir = (root / "ARM").is_dir()
+    if has_arm_section or (has_arm_dir and (uv4_path.is_file() or (root / "ARM" / "cmsis-toolbox").is_dir())):
+        arm_sec = sections.get("ARM") or sections.get("ARMADS") or {}
+        ver = arm_sec.get("VERSION", "").lstrip("vV")
+        cpackget_candidates = []
+        if cmsis_toolbox:
+            cpackget_candidates.append(Path(cmsis_toolbox) / "bin" / "cpackget.exe")
+        cpackget_candidates.append(root / "ARM" / "cmsis-toolbox" / "bin" / "cpackget.exe")
+        cpackget_str = next((str(p.resolve()) for p in cpackget_candidates if p.is_file()), "")
+        actual_rte = rte_path or (
+            str(root / "ARM" / "PACK") if (root / "ARM" / "PACK").is_dir() else default_packs
+        )
+        results.append(
+            KeilInstallation(
+                product_type="MDK-ARM",
+                root_dir=str(root.resolve()),
+                version=ver,
+                supports_arm_pack=True,
+                rte_path=actual_rte,
+                cpackget_exe=cpackget_str,
+                pack_unzip_exe=pack_unzip_str,
+                uv4_exe=uv4_str,
+                source=source,
             )
+        )
+
+    # 2. C51 / C251 / C166（须存在对应工具链子目录，避免 MDK TOOLS.INI 残留空节误报）
+    for prod in ("C51", "C251", "C166"):
+        if (root / prod).is_dir():
+            ver = sections.get(prod, {}).get("VERSION", "").lstrip("vV")
+            results.append(
+                KeilInstallation(
+                    product_type=prod,
+                    root_dir=str(root.resolve()),
+                    version=ver,
+                    supports_arm_pack=False,
+                    uv4_exe=uv4_str,
+                    source=source,
+                )
+            )
+
+    return results
+
+
+def detect_keil_installations() -> list[KeilInstallation]:
+    """通过只读注册表与常见磁盘路径探测本机全部 Keil 安装实例（区分 MDK-ARM / C51 / C251 / C166）。"""
+    candidate_roots: list[tuple[Path, str]] = []
+
+    # 1. 只读查询 Windows 注册表 Keil\Products 键
+    if winreg is not None:
+        for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+            for sub in (r"SOFTWARE\Keil\Products", r"SOFTWARE\WOW6432Node\Keil\Products"):
+                try:
+                    with winreg.OpenKey(hive, sub, 0, winreg.KEY_READ) as k:
+                        idx = 0
+                        while True:
+                            try:
+                                prod_key = winreg.EnumKey(k, idx)
+                                idx += 1
+                                with winreg.OpenKey(k, prod_key, 0, winreg.KEY_READ) as sk:
+                                    raw_path, _ = winreg.QueryValueEx(sk, "Path")
+                                    p = Path(str(raw_path).strip().strip('"'))
+                                    # 注册表 Path 通常指向 ...\MDK\ARM 或 ...\C251，根目录是其父目录
+                                    root = p.parent if p.name.upper() in ("ARM", "C51", "C251", "C166") else p
+                                    if root.is_dir():
+                                        candidate_roots.append((root, "Registry"))
+                            except OSError:
+                                break
+                except OSError:
+                    continue
+
+    # 2. 扫描常见盘符 Keil 目录（只查顶层固定子目录，毫秒级完成）
+    sub_patterns = (
+        "Keil_v5",
+        r"Keil_v5\MDK",
+        r"Keil_v5\C51",
+        r"Keil_v5\C251",
+        "Keil",
+        r"Keil\MDK",
+        "MDK",
+        r"Software\Keil_v5",
+        r"Software\Keil_v5\MDK",
+    )
+    for drive in ("C", "D", "E", "F", "G"):
+        d_root = Path(f"{drive}:\\")
+        if not d_root.exists():
+            continue
+        for rel in sub_patterns:
+            cand = d_root / rel
+            if (cand / "TOOLS.INI").is_file() or (cand / "UV4" / "UV4.exe").is_file():
+                candidate_roots.append((cand, "Local Scan"))
+
+    installations: list[KeilInstallation] = []
+    seen: set[tuple[str, str]] = set()
+    for root, src in candidate_roots:
+        for inst in inspect_keil_directory(root, source=src):
+            dedup_key = (os.path.normcase(inst.root_dir), inst.product_type)
+            if dedup_key not in seen:
+                seen.add(dedup_key)
+                installations.append(inst)
+
+    # MDK-ARM 排在最前面，且带 cpackget.exe 的优先
+    installations.sort(
+        key=lambda x: (
+            0 if x.supports_arm_pack else 1,
+            0 if x.cpackget_exe else 1,
+            x.root_dir.lower(),
+        )
+    )
+    return installations
+
+
+def detect_keil() -> KeilInfo:
+    """检测本机全部 Keil 实例并汇总主 MDK-ARM 信息（区分 C51/C251）。"""
+    local_appdata = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local"))
+    default_packs = str(local_appdata / "Arm" / "Packs")
+    installations = detect_keil_installations()
+
+    mdk_list = [i for i in installations if i.supports_arm_pack]
+    if mdk_list:
+        primary = mdk_list[0]
+        summary_parts = [f"{i.product_type} {i.version}".strip() + f" ({i.root_dir})" for i in installations]
+        return KeilInfo(
+            found=True,
+            mdk_root=primary.root_dir,
+            cpackget_exe=primary.cpackget_exe,
+            packs_dir=primary.rte_path or default_packs,
+            note=f"探测到 {len(installations)} 个 Keil 实例：" + " | ".join(summary_parts),
+            installations=installations,
+        )
+
+    if installations:
+        summary_parts = [f"{i.product_type} {i.version}".strip() + f" ({i.root_dir})" for i in installations]
+        return KeilInfo(
+            found=False,
+            packs_dir=default_packs if Path(default_packs).is_dir() else "",
+            note="仅检测到非 ARM Keil：" + " | ".join(summary_parts) + "（不支持 ARM CMSIS Pack）",
+            installations=installations,
+        )
 
     return KeilInfo(
         found=False,
-        packs_dir=packs_dir if Path(packs_dir).is_dir() else "",
+        packs_dir=default_packs if Path(default_packs).is_dir() else "",
         note="未检测到 Keil MDK-ARM（不影响纯 VS Code + CMake 流程）",
+        installations=[],
     )
 
 

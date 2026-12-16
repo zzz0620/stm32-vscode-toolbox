@@ -6,7 +6,8 @@
     .\build_exe.ps1 -InstallPyInstaller
 #>
 param(
-    [switch]$InstallPyInstaller
+    [switch]$InstallPyInstaller,
+    [string]$OutputName = "STM32_VSCode_Toolbox"
 )
 
 $ErrorActionPreference = "Stop"
@@ -30,13 +31,13 @@ if (-not $hasPyInstaller) {
     }
 }
 
-Write-Host "[2/3] 开始打包单文件 exe（无控制台黑框）..." -ForegroundColor Cyan
+Write-Host "[2/3] 开始打包单文件 exe（无控制台黑框）：$OutputName.exe ..." -ForegroundColor Cyan
 python -m PyInstaller `
     --noconfirm `
     --clean `
     --onefile `
     --windowed `
-    --name "STM32_VSCode_Toolbox" `
+    --name "$OutputName" `
     --hidden-import "PySide6.QtCore" `
     --hidden-import "PySide6.QtGui" `
     --hidden-import "PySide6.QtWidgets" `
@@ -47,7 +48,7 @@ if ($LASTEXITCODE -ne 0) {
     exit $LASTEXITCODE
 }
 
-$OutputExe = Join-Path $ProjectRoot "dist\STM32_VSCode_Toolbox.exe"
+$OutputExe = Join-Path $ProjectRoot "dist\$OutputName.exe"
 if (Test-Path $OutputExe) {
     $SizeMB = [Math]::Round((Get-Item $OutputExe).Length / 1MB, 2)
     Write-Host "[3/3] 打包成功：$OutputExe ($SizeMB MB)" -ForegroundColor Green

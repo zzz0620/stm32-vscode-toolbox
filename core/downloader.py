@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from core.backup import BackupManager
-from core.env_scanner import CREATE_NO_WINDOW, get_raw_user_path
+from core.env_scanner import CREATE_NO_WINDOW, KeilInstallation, get_raw_user_path
 
 ProgressCallback = Callable[[int, int, str], None]
 LogCallback = Callable[[str], None]
@@ -129,32 +129,179 @@ SVD_RAW_MIRRORS: list[str] = [
     "https://fastly.jsdelivr.net/gh/cmsis-svd/cmsis-svd-data@main/{rel_path}",
 ]
 
-# Arm 官方 Open-CMSIS-Pack GitHub 镜像映射（附静态最新直链兜底，无代理也可走加速镜像）
+# Arm 官方 Open-CMSIS-Pack & ARM-software 镜像库（共 27 项，全部实测核实 .pack 资产，附静态直链兜底）
+KEIL_PACK_CATEGORIES: list[str] = [
+    "全部",
+    "STM32 主流与高性能",
+    "STM32 超低功耗与无线",
+    "ARM CMSIS 核心与组件",
+]
+
 KEIL_PACK_REPOS: dict[str, dict[str, str]] = {
+    # --- STM32 主流与高性能 ---
     "STM32H7xx_DFP": {
+        "category": "STM32 主流与高性能",
         "repo": "Open-CMSIS-Pack/STM32H7xx_DFP",
         "fallback_url": "https://github.com/Open-CMSIS-Pack/STM32H7xx_DFP/releases/download/v4.1.3/Keil.STM32H7xx_DFP.4.1.3.pack",
-        "desc": "STM32H7 系列芯片支持包（如 STM32H743/H750）",
+        "desc": "STM32H7 高性能（H743/H750/H723 等）",
+    },
+    "STM32H7RSxx_DFP": {
+        "category": "STM32 主流与高性能",
+        "repo": "Open-CMSIS-Pack/STM32H7RSxx_DFP",
+        "fallback_url": "https://github.com/Open-CMSIS-Pack/STM32H7RSxx_DFP/releases/download/v1.1.0/Keil.STM32H7RSxx_DFP.1.1.0.pack",
+        "desc": "STM32H7R/S 引导型高性能（H7R3/H7S7 等）",
+    },
+    "STM32H5xx_DFP": {
+        "category": "STM32 主流与高性能",
+        "repo": "Open-CMSIS-Pack/STM32H5xx_DFP",
+        "fallback_url": "https://github.com/Open-CMSIS-Pack/STM32H5xx_DFP/releases/download/v2.3.1/Keil.STM32H5xx_DFP.2.3.1.pack",
+        "desc": "STM32H5 Cortex-M33 高性能（H563/H503 等）",
     },
     "STM32F4xx_DFP": {
+        "category": "STM32 主流与高性能",
         "repo": "Open-CMSIS-Pack/STM32F4xx_DFP",
         "fallback_url": "https://github.com/Open-CMSIS-Pack/STM32F4xx_DFP/releases/download/v3.1.1/Keil.STM32F4xx_DFP.3.1.1.pack",
-        "desc": "STM32F4 系列芯片支持包（如 STM32F407/F429）",
-    },
-    "STM32G4xx_DFP": {
-        "repo": "Open-CMSIS-Pack/STM32G4xx_DFP",
-        "fallback_url": "https://github.com/Open-CMSIS-Pack/STM32G4xx_DFP/releases/download/v2.2.0/Keil.STM32G4xx_DFP.2.2.0.pack",
-        "desc": "STM32G4 系列芯片支持包（如 STM32G474）",
-    },
-    "STM32L4xx_DFP": {
-        "repo": "Open-CMSIS-Pack/STM32L4xx_DFP",
-        "fallback_url": "https://github.com/Open-CMSIS-Pack/STM32L4xx_DFP/releases/download/v3.1.0/Keil.STM32L4xx_DFP.3.1.0.pack",
-        "desc": "STM32L4 系列芯片支持包（如 STM32L4R5/L476）",
+        "desc": "STM32F4 经典主力（F407/F429/F405/F411 等）",
     },
     "STM32F1xx_DFP": {
+        "category": "STM32 主流与高性能",
         "repo": "",
         "fallback_url": "https://www.keil.com/pack/Keil.STM32F1xx_DFP.2.4.1.pack",
-        "desc": "STM32F1 系列芯片支持包（如 STM32F103C8/RB）",
+        "desc": "STM32F1 经典入门（F103C8/RB/ZE 等）",
+    },
+    "STM32G4xx_DFP": {
+        "category": "STM32 主流与高性能",
+        "repo": "Open-CMSIS-Pack/STM32G4xx_DFP",
+        "fallback_url": "https://github.com/Open-CMSIS-Pack/STM32G4xx_DFP/releases/download/v2.2.0/Keil.STM32G4xx_DFP.2.2.0.pack",
+        "desc": "STM32G4 混合信号与电控（G431/G474 等）",
+    },
+    "STM32F7xx_DFP": {
+        "category": "STM32 主流与高性能",
+        "repo": "Open-CMSIS-Pack/STM32F7xx_DFP",
+        "fallback_url": "https://github.com/Open-CMSIS-Pack/STM32F7xx_DFP/releases/download/v3.1.1/Keil.STM32F7xx_DFP.3.1.1.pack",
+        "desc": "STM32F7 Cortex-M7（F746/F767 等）",
+    },
+    "STM32G0xx_DFP": {
+        "category": "STM32 主流与高性能",
+        "repo": "Open-CMSIS-Pack/STM32G0xx_DFP",
+        "fallback_url": "https://github.com/Open-CMSIS-Pack/STM32G0xx_DFP/releases/download/v2.1.0/Keil.STM32G0xx_DFP.2.1.0.pack",
+        "desc": "STM32G0 高性价比 M0+（G030/G070/G0B1 等）",
+    },
+    "STM32F0xx_DFP": {
+        "category": "STM32 主流与高性能",
+        "repo": "Open-CMSIS-Pack/STM32F0xx_DFP",
+        "fallback_url": "https://github.com/Open-CMSIS-Pack/STM32F0xx_DFP/releases/download/v3.1.1/Keil.STM32F0xx_DFP.3.1.1.pack",
+        "desc": "STM32F0 入门级 M0（F030/F072 等）",
+    },
+    "STM32F2xx_DFP": {
+        "category": "STM32 主流与高性能",
+        "repo": "Open-CMSIS-Pack/STM32F2xx_DFP",
+        "fallback_url": "https://github.com/Open-CMSIS-Pack/STM32F2xx_DFP/releases/download/v3.1.0/Keil.STM32F2xx_DFP.3.1.0.pack",
+        "desc": "STM32F2 Cortex-M3（F205/F207 等）",
+    },
+    "STM32F3xx_DFP": {
+        "category": "STM32 主流与高性能",
+        "repo": "Open-CMSIS-Pack/STM32F3xx_DFP",
+        "fallback_url": "https://github.com/Open-CMSIS-Pack/STM32F3xx_DFP/releases/download/v3.1.0/Keil.STM32F3xx_DFP.3.1.0.pack",
+        "desc": "STM32F3 模拟混合信号（F303/F334 等）",
+    },
+    "STM32C0xx_DFP": {
+        "category": "STM32 主流与高性能",
+        "repo": "Open-CMSIS-Pack/STM32C0xx_DFP",
+        "fallback_url": "https://github.com/Open-CMSIS-Pack/STM32C0xx_DFP/releases/download/v2.4.0/Keil.STM32C0xx_DFP.2.4.0.pack",
+        "desc": "STM32C0 8位替代低成本 M0+（C011/C031 等）",
+    },
+    "STM32N6xx_DFP": {
+        "category": "STM32 主流与高性能",
+        "repo": "Open-CMSIS-Pack/STM32N6xx_DFP",
+        "fallback_url": "https://github.com/Open-CMSIS-Pack/STM32N6xx_DFP/releases/download/v1.2.2/Keil.STM32N6xx_DFP.1.2.2.pack",
+        "desc": "STM32N6 边缘 AI NPU 旗舰（Cortex-M55）",
+    },
+    # --- STM32 超低功耗与无线 ---
+    "STM32L4xx_DFP": {
+        "category": "STM32 超低功耗与无线",
+        "repo": "Open-CMSIS-Pack/STM32L4xx_DFP",
+        "fallback_url": "https://github.com/Open-CMSIS-Pack/STM32L4xx_DFP/releases/download/v3.1.0/Keil.STM32L4xx_DFP.3.1.0.pack",
+        "desc": "STM32L4 超低功耗主力（L431/L476/L4R5 等）",
+    },
+    "STM32L0xx_DFP": {
+        "category": "STM32 超低功耗与无线",
+        "repo": "Open-CMSIS-Pack/STM32L0xx_DFP",
+        "fallback_url": "https://github.com/Open-CMSIS-Pack/STM32L0xx_DFP/releases/download/v3.1.0/Keil.STM32L0xx_DFP.3.1.0.pack",
+        "desc": "STM32L0 超低功耗 M0+（L051/L073 等）",
+    },
+    "STM32L1xx_DFP": {
+        "category": "STM32 超低功耗与无线",
+        "repo": "Open-CMSIS-Pack/STM32L1xx_DFP",
+        "fallback_url": "https://github.com/Open-CMSIS-Pack/STM32L1xx_DFP/releases/download/v2.1.0/Keil.STM32L1xx_DFP.2.1.0.pack",
+        "desc": "STM32L1 超低功耗 M3（L151/L152 等）",
+    },
+    "STM32L5xx_DFP": {
+        "category": "STM32 超低功耗与无线",
+        "repo": "Open-CMSIS-Pack/STM32L5xx_DFP",
+        "fallback_url": "https://github.com/Open-CMSIS-Pack/STM32L5xx_DFP/releases/download/v2.1.0/Keil.STM32L5xx_DFP.2.1.0.pack",
+        "desc": "STM32L5 TrustZone 超低功耗 M33",
+    },
+    "STM32U0xx_DFP": {
+        "category": "STM32 超低功耗与无线",
+        "repo": "Open-CMSIS-Pack/STM32U0xx_DFP",
+        "fallback_url": "https://github.com/Open-CMSIS-Pack/STM32U0xx_DFP/releases/download/v2.2.0/Keil.STM32U0xx_DFP.2.2.0.pack",
+        "desc": "STM32U0 新一代超低功耗 M0+",
+    },
+    "STM32U5xx_DFP": {
+        "category": "STM32 超低功耗与无线",
+        "repo": "Open-CMSIS-Pack/STM32U5xx_DFP",
+        "fallback_url": "https://github.com/Open-CMSIS-Pack/STM32U5xx_DFP/releases/download/v3.2.0/Keil.STM32U5xx_DFP.3.2.0.pack",
+        "desc": "STM32U5 高集成超低功耗 M33（U575/U585 等）",
+    },
+    "STM32WBxx_DFP": {
+        "category": "STM32 超低功耗与无线",
+        "repo": "Open-CMSIS-Pack/STM32WBxx_DFP",
+        "fallback_url": "https://github.com/Open-CMSIS-Pack/STM32WBxx_DFP/releases/download/v2.0.1/Keil.STM32WBxx_DFP.2.0.1.pack",
+        "desc": "STM32WB 双核 BLE/Zigbee 无线（WB55 等）",
+    },
+    "STM32WBAxx_DFP": {
+        "category": "STM32 超低功耗与无线",
+        "repo": "Open-CMSIS-Pack/STM32WBAxx_DFP",
+        "fallback_url": "https://github.com/Open-CMSIS-Pack/STM32WBAxx_DFP/releases/download/v2.2.0/Keil.STM32WBAxx_DFP.2.2.0.pack",
+        "desc": "STM32WBA 新一代 BLE 5.4 无线 M33",
+    },
+    "STM32WLxx_DFP": {
+        "category": "STM32 超低功耗与无线",
+        "repo": "Open-CMSIS-Pack/STM32WLxx_DFP",
+        "fallback_url": "https://github.com/Open-CMSIS-Pack/STM32WLxx_DFP/releases/download/v2.1.0/Keil.STM32WLxx_DFP.2.1.0.pack",
+        "desc": "STM32WL Sub-GHz LoRa 无线 SoC",
+    },
+    # --- ARM CMSIS 核心与组件 ---
+    "ARM.CMSIS (v6)": {
+        "category": "ARM CMSIS 核心与组件",
+        "repo": "ARM-software/CMSIS_6",
+        "fallback_url": "https://github.com/ARM-software/CMSIS_6/releases/download/v6.4.0/ARM.CMSIS.6.4.0.pack",
+        "desc": "ARM CMSIS 6 核心包（新版 STM32 DFP 必需基础依赖）",
+    },
+    "ARM.CMSIS-DSP": {
+        "category": "ARM CMSIS 核心与组件",
+        "repo": "ARM-software/CMSIS-DSP",
+        "fallback_url": "https://github.com/ARM-software/CMSIS-DSP/releases/download/v1.18.0/ARM.CMSIS-DSP.1.18.0.pack",
+        "desc": "ARM CMSIS-DSP 数字信号处理与矩阵运算库（FFT/PID/KF）",
+    },
+    "ARM.CMSIS-FreeRTOS": {
+        "category": "ARM CMSIS 核心与组件",
+        "repo": "ARM-software/CMSIS-FreeRTOS",
+        "fallback_url": "https://github.com/ARM-software/CMSIS-FreeRTOS/releases/download/v11.3.3/ARM.CMSIS-FreeRTOS.11.3.3.pack",
+        "desc": "ARM CMSIS-FreeRTOS 官方 Pack（RTOS2 适配）",
+    },
+    "ARM.CMSIS-Compiler": {
+        "category": "ARM CMSIS 核心与组件",
+        "repo": "ARM-software/CMSIS-Compiler",
+        "fallback_url": "https://github.com/ARM-software/CMSIS-Compiler/releases/download/v2.3.0/ARM.CMSIS-Compiler.2.3.0.pack",
+        "desc": "ARM CMSIS-Compiler 标准 I/O 重定向组件",
+    },
+    "ARM.CMSIS-Driver_STM32": {
+        "category": "ARM CMSIS 核心与组件",
+        "repo": "Open-CMSIS-Pack/CMSIS-Driver_STM32",
+        "fallback_url": "https://github.com/Open-CMSIS-Pack/CMSIS-Driver_STM32/releases/download/v1.5.0/ARM.CMSIS-Driver_STM32.1.5.0.pack",
+        "desc": "STM32 CMSIS-Driver 统一外设驱动适配包",
     },
 }
 
@@ -505,18 +652,17 @@ def download_svd_file(
     raise RuntimeError(f"下载 {chip_model} SVD 失败：{last_err}")
 
 
-def download_and_install_keil_pack(
+def download_keil_pack(
     pack_family: str,
     install_root: Path | str,
-    cpackget_exe: str,
     proxy_url: str = "",
     progress_cb: Optional[ProgressCallback] = None,
     log_cb: Optional[LogCallback] = None,
-) -> tuple[Path, str]:
-    """从 Arm 官方 GitHub Open-CMSIS-Pack 拉取 .pack 并通过 cpackget.exe 离线安装（支持无代理镜像兜底）。"""
+) -> Path:
+    """仅下载指定的 Keil .pack 离线包到 `<install_root>/packs/` 并校验 ZIP 完整性。"""
     info = KEIL_PACK_REPOS.get(pack_family)
     if not info:
-        raise ValueError(f"不支持的 Pack 系列：{pack_family}")
+        raise ValueError(f"不支持的 Pack 名称：{pack_family}")
 
     tag = ""
     asset_name = ""
@@ -529,7 +675,7 @@ def download_and_install_keil_pack(
             tag, asset_name, download_url = resolve_github_release_asset(repo, ".pack", proxy_url=proxy_url)
         except Exception as exc:
             if log_cb:
-                log_cb(f"GitHub API 查询失败（{exc}），尝试稳定版直链兜底...")
+                log_cb(f"GitHub API 查询失败（{exc}），自动切换稳定版直链兜底...")
 
     if not download_url:
         fallback_url = info.get("fallback_url", "")
@@ -551,28 +697,114 @@ def download_and_install_keil_pack(
         log_cb=log_cb,
     )
 
-    if not cpackget_exe or not Path(cpackget_exe).is_file():
-        msg = f"已下载离线包到 {pack_path}，但未检测到 cpackget.exe，请手动双击或用 Keil Pack Installer 导入。"
+    if not zipfile.is_zipfile(pack_path):
+        pack_path.unlink(missing_ok=True)
+        raise ValueError(f"下载的 {asset_name} 不是有效的 CMSIS .pack (ZIP) 归档文件")
+
+    if log_cb:
+        log_cb(f".pack 下载并校验完成：{pack_path} ({pack_path.stat().st_size / 1048576:.2f} MB)")
+    return pack_path
+
+
+def install_keil_pack_to_keil(
+    pack_path: Path | str,
+    keil_install: Optional[KeilInstallation] = None,
+    cpackget_exe: str = "",
+    rte_path: str = "",
+    log_cb: Optional[LogCallback] = None,
+) -> str:
+    """将本地 .pack 安装并配置到指定的 Keil MDK-ARM 实例（自动绑定其真实 RTEPATH / CMSIS_PACK_ROOT）。"""
+    pack = Path(pack_path)
+    if not pack.is_file():
+        raise FileNotFoundError(f"未找到离线包文件：{pack}")
+
+    if keil_install is not None:
+        if not keil_install.supports_arm_pack:
+            raise ValueError(
+                f"所选 Keil 实例为 {keil_install.product_type} ({keil_install.root_dir})，"
+                "不支持安装 ARM CMSIS .pack，请选择 MDK-ARM 实例。"
+            )
+        cpackget_exe = cpackget_exe or keil_install.cpackget_exe
+        rte_path = rte_path or keil_install.rte_path
+
+    env = os.environ.copy()
+    if rte_path:
+        Path(rte_path).mkdir(parents=True, exist_ok=True)
+        env["CMSIS_PACK_ROOT"] = rte_path
+
+    if cpackget_exe and Path(cpackget_exe).is_file():
+        if log_cb:
+            log_cb(f"调用 cpackget.exe 安装到 {rte_path or '默认 Packs 目录'}：{pack.name} ...")
+        cmd = [cpackget_exe, "add", "--agree-embedded-license", str(pack)]
+        proc = subprocess.run(
+            cmd,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=180.0,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        output = (proc.stdout + "\n" + proc.stderr).strip()
+        if proc.returncode != 0:
+            raise RuntimeError(f"cpackget 安装失败（退出码 {proc.returncode}）：{output}")
+        if log_cb:
+            log_cb(f"Keil Pack 已配置完成：{pack.name} -> {rte_path or '默认 Packs 目录'}")
+        return output or f"已安装到 {rte_path or '默认 Packs 目录'}"
+
+    if keil_install is not None and keil_install.pack_unzip_exe and Path(keil_install.pack_unzip_exe).is_file():
+        if log_cb:
+            log_cb(f"未见 cpackget.exe，调用 Keil PackUnzip.exe 安装：{pack.name} ...")
+        proc = subprocess.run(
+            [keil_install.pack_unzip_exe, str(pack)],
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=180.0,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        output = (proc.stdout + "\n" + proc.stderr).strip()
+        if proc.returncode != 0:
+            raise RuntimeError(f"PackUnzip 安装失败（退出码 {proc.returncode}）：{output}")
+        return output or "已通过 PackUnzip 完成安装"
+
+    msg = f"未检测到可用 cpackget.exe / PackUnzip.exe，已保留离线包于 {pack}，请双击该文件或通过 Keil Pack Installer 导入。"
+    if log_cb:
+        log_cb(msg)
+    return msg
+
+
+def download_and_install_keil_pack(
+    pack_family: str,
+    install_root: Path | str,
+    cpackget_exe: str = "",
+    proxy_url: str = "",
+    progress_cb: Optional[ProgressCallback] = None,
+    log_cb: Optional[LogCallback] = None,
+    install_to_keil: bool = True,
+    keil_install: Optional[KeilInstallation] = None,
+) -> tuple[Path, str]:
+    """下载 Keil .pack 并按需配置安装到指定 Keil MDK-ARM 实例。"""
+    pack_path = download_keil_pack(
+        pack_family=pack_family,
+        install_root=install_root,
+        proxy_url=proxy_url,
+        progress_cb=progress_cb,
+        log_cb=log_cb,
+    )
+    if not install_to_keil:
+        msg = f"仅下载模式：已保存离线包至 {pack_path}（未配置到 Keil）。"
         if log_cb:
             log_cb(msg)
         return pack_path, msg
 
-    if log_cb:
-        log_cb(f"调用 cpackget.exe 安装：{pack_path.name} ...")
-    cmd = [cpackget_exe, "add", "--agree-embedded-license", str(pack_path)]
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=180.0,
-        creationflags=CREATE_NO_WINDOW,
+    install_msg = install_keil_pack_to_keil(
+        pack_path=pack_path,
+        keil_install=keil_install,
+        cpackget_exe=cpackget_exe,
+        log_cb=log_cb,
     )
-    output = (proc.stdout + "\n" + proc.stderr).strip()
-    if proc.returncode != 0:
-        raise RuntimeError(f"cpackget 安装失败（退出码 {proc.returncode}）：{output}")
-
-    if log_cb:
-        log_cb(f"Keil Pack 安装完成：{pack_path.name}")
-    return pack_path, output or "安装成功"
+    return pack_path, install_msg
