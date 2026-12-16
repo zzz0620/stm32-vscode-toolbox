@@ -1,0 +1,1853 @@
+"""STM32 VS Code + CMake 一键配置与 Keil 迁移桌面工具（PySide6 极简工程灰白风主界面）。"""
+
+from __future__ import annotations
+
+import os
+import sys
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtGui import QColor, QFont
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QCheckBox,
+    QComboBox,
+    QFileDialog,
+    QFormLayout,
+    QFrame,
+    QGridLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSplitter,
+    QStackedWidget,
+    QTabWidget,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from core import __version__
+from core.backup import BackupManager
+from core.downloader import (
+    KEIL_PACK_REPOS,
+    SVD_CATALOG,
+    TOOLCHAIN_CATALOG,
+    download_and_install_keil_pack,
+    download_and_install_tool,
+    download_svd_file,
+    prepend_dirs_to_user_path,
+    set_user_path_via_dotnet,
+)
+from core.env_scanner import (
+    EnvironmentReport,
+    scan_environment,
+    test_openocd_handshake,
+)
+from core.extensions import (
+    RECOMMENDED_BUNDLE,
+    ExtensionItem,
+    clean_orphan_dirs,
+    install_extensions,
+    scan_extensions,
+    uninstall_extensions,
+)
+from core.project_migrator import (
+    UvprojxInfo,
+    analyze_elf_dma_risks,
+    detect_project_name_and_chip,
+    find_svd_for_chip,
+    generate_clangd_for_cmake,
+    generate_clangd_for_keil_mode_a,
+    generate_vscode_tasks_and_launch,
+    guess_openocd_target,
+    inject_cmake_lists,
+    inspect_h7_linker_script,
+    migrate_keil_to_cmake_mode_b,
+    parse_uvprojx,
+    patch_h7_linker_script,
+    scan_user_sources,
+)
+from core.vscode_config import (
+    SettingsOptions,
+    TeamPreset,
+    ToolchainPathHints,
+    apply_keil_keybindings,
+    apply_vscode_settings,
+    export_team_preset,
+    import_team_preset,
+)
+
+APP_STYLESHEET = """
+QMainWindow, QWidget {
+    background-color: #FFFFFF;
+    color: #1F2328;
+    font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif;
+    font-size: 9pt;
+}
+QListWidget#NavList {
+    background-color: #F6F7F9;
+    border: none;
+    border-right: 1px solid #D0D7DE;
+    outline: none;
+    padding-top: 6px;
+}
+QListWidget#NavList::item {
+    padding: 11px 16px;
+    border-left: 3px solid transparent;
+    color: #24292F;
+}
+QListWidget#NavList::item:hover {
+    background-color: #EAEEF2;
+}
+QListWidget#NavList::item:selected {
+    background-color: #FFFFFF;
+    color: #0969DA;
+    font-weight: 600;
+    border-left: 3px solid #0969DA;
+}
+QGroupBox {
+    font-weight: 600;
+    border: 1px solid #D0D7DE;
+    border-radius: 4px;
+    margin-top: 10px;
+    padding: 10px;
+    background-color: #FFFFFF;
+}
+QGroupBox::title {
+    subcontrol-origin: margin;
+    left: 10px;
+    padding: 0 4px;
+    color: #1F2328;
+}
+QPushButton {
+    background-color: #F6F8FA;
+    border: 1px solid #D0D7DE;
+    border-radius: 4px;
+    padding: 5px 12px;
+    color: #24292F;
+}
+QPushButton:hover {
+    background-color: #EEF1F4;
+    border-color: #AFB8C1;
+}
+QPushButton:pressed {
+    background-color: #E2E6EA;
+}
+QPushButton:disabled {
+    color: #8C959F;
+    background-color: #F6F8FA;
+}
+QPushButton#PrimaryBtn {
+    background-color: #0969DA;
+    border: 1px solid #0969DA;
+    color: #FFFFFF;
+    font-weight: 600;
+}
+QPushButton#PrimaryBtn:hover {
+    background-color: #0860CA;
+}
+QPushButton#DangerBtn {
+    background-color: #FFFFFF;
+    border: 1px solid #CF222E;
+    color: #CF222E;
+}
+QPushButton#DangerBtn:hover {
+    background-color: #FFEBE9;
+}
+QLineEdit, QComboBox, QPlainTextEdit {
+    border: 1px solid #D0D7DE;
+    border-radius: 4px;
+    padding: 4px 6px;
+    background-color: #FFFFFF;
+}
+QLineEdit:focus, QComboBox:focus, QPlainTextEdit:focus {
+    border-color: #0969DA;
+}
+QTableWidget {
+    border: 1px solid #D0D7DE;
+    gridline-color: #EAEEF2;
+    selection-background-color: #DDF4FF;
+    selection-color: #1F2328;
+    alternate-background-color: #FAFBFD;
+}
+QHeaderView::section {
+    background-color: #F6F8FA;
+    border: none;
+    border-right: 1px solid #D0D7DE;
+    border-bottom: 1px solid #D0D7DE;
+    padding: 5px 8px;
+    font-weight: 600;
+    color: #24292F;
+}
+QTabWidget::pane {
+    border: 1px solid #D0D7DE;
+    border-radius: 4px;
+    top: -1px;
+}
+QTabBar::tab {
+    background-color: #F6F8FA;
+    border: 1px solid #D0D7DE;
+    padding: 6px 14px;
+    margin-right: 2px;
+    border-top-left-radius: 4px;
+    border-top-right-radius: 4px;
+}
+QTabBar::tab:selected {
+    background-color: #FFFFFF;
+    border-bottom-color: #FFFFFF;
+    color: #0969DA;
+    font-weight: 600;
+}
+QProgressBar {
+    border: 1px solid #D0D7DE;
+    border-radius: 4px;
+    text-align: center;
+    background-color: #F6F8FA;
+    height: 18px;
+}
+QProgressBar::chunk {
+    background-color: #0969DA;
+}
+QPlainTextEdit#LogView {
+    background-color: #FAFBFD;
+    font-family: "Consolas", "Cascadia Mono", monospace;
+    font-size: 8.5pt;
+    border: 1px solid #D0D7DE;
+}
+"""
+
+
+class WorkerThread(QThread):
+    """通用后台任务线程，避免扫描/下载/OpenOCD/卸载阻塞主界面。"""
+
+    log_signal = Signal(str)
+    progress_signal = Signal(int, int, str)
+    done_signal = Signal(object)
+    error_signal = Signal(str)
+
+    def __init__(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
+        super().__init__()
+        self._fn = fn
+        self._args = args
+        self._kwargs = kwargs
+
+    def run(self) -> None:
+        try:
+            result = self._fn(*self._args, **self._kwargs)
+            self.done_signal.emit(result)
+        except Exception as exc:
+            self.error_signal.emit(str(exc))
+
+
+def _set_status_item(item: QTableWidgetItem, status: str) -> None:
+    colors = {
+        "ok": QColor("#1A7F37"),
+        "recommended": QColor("#1A7F37"),
+        "warning": QColor("#9A6700"),
+        "redundant": QColor("#9A6700"),
+        "orphan": QColor("#BC4C00"),
+        "conflict": QColor("#CF222E"),
+        "missing": QColor("#CF222E"),
+        "HIGH": QColor("#CF222E"),
+        "INFO": QColor("#0969DA"),
+    }
+    if status in colors:
+        item.setForeground(colors[status])
+        font = item.font()
+        font.setBold(True)
+        item.setFont(font)
+
+
+class MainWindow(QMainWindow):
+    """STM32 VS Code Toolbox 主窗口（6 栏纯文字导航 + 底部可折叠实时日志）。"""
+
+    def __init__(self, auto_scan: bool = True) -> None:
+        super().__init__()
+        self.setWindowTitle(f"STM32 VS Code + CMake 工具箱 v{__version__}")
+        self.resize(1180, 780)
+        self.setMinimumSize(980, 660)
+
+        # 确定备份目录（放在程序所在目录下 backups/）
+        if getattr(sys, "frozen", False):
+            self.app_dir = Path(sys.executable).resolve().parent
+        else:
+            self.app_dir = Path(__file__).resolve().parent.parent
+        self.backup_mgr = BackupManager(self.app_dir / "backups")
+
+        self.env_report: Optional[EnvironmentReport] = None
+        self.ext_items: list[ExtensionItem] = []
+        self.parsed_uvprojx: Optional[UvprojxInfo] = None
+        self.installed_tool_bins: dict[str, str] = {}
+        self._workers: list[WorkerThread] = []
+
+        self._build_ui()
+        self.setStyleSheet(APP_STYLESHEET)
+        self._refresh_snapshots_table()
+        self.append_log(f"工具箱就绪（工作目录：{self.app_dir}，备份目录：{self.backup_mgr.backup_root}）")
+
+        if auto_scan:
+            self.run_env_scan()
+
+    # ------------------------------------------------------------------
+    # 布局骨架
+    # ------------------------------------------------------------------
+    def _build_ui(self) -> None:
+        central = QWidget()
+        self.setCentralWidget(central)
+        root_layout = QVBoxLayout(central)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(0)
+
+        splitter = QSplitter(Qt.Orientation.Vertical)
+        root_layout.addWidget(splitter)
+
+        # 上半区：左侧 6 栏导航 + 右侧页面堆叠
+        top_widget = QWidget()
+        top_layout = QHBoxLayout(top_widget)
+        top_layout.setContentsMargins(0, 0, 0, 0)
+        top_layout.setSpacing(0)
+
+        self.nav_list = QListWidget()
+        self.nav_list.setObjectName("NavList")
+        self.nav_list.setFixedWidth(185)
+        nav_titles = [
+            "环境与硬件体检",
+            "VS Code 插件管理",
+            "工具链与离线包",
+            "体感配置与预设",
+            "工程与 Keil 迁移",
+            "备份回滚与日志",
+        ]
+        for title in nav_titles:
+            self.nav_list.addItem(QListWidgetItem(title))
+        self.nav_list.currentRowChanged.connect(self._on_nav_changed)
+        top_layout.addWidget(self.nav_list)
+
+        self.pages = QStackedWidget()
+        self.pages.addWidget(self._build_page_env())
+        self.pages.addWidget(self._build_page_extensions())
+        self.pages.addWidget(self._build_page_downloader())
+        self.pages.addWidget(self._build_page_vscode_config())
+        self.pages.addWidget(self._build_page_project())
+        self.pages.addWidget(self._build_page_backup())
+        top_layout.addWidget(self.pages, stretch=1)
+
+        splitter.addWidget(top_widget)
+
+        # 底部常驻可折叠纯文本实时日志区
+        self.log_container = QWidget()
+        log_layout = QVBoxLayout(self.log_container)
+        log_layout.setContentsMargins(8, 4, 8, 6)
+        log_layout.setSpacing(4)
+
+        log_bar = QHBoxLayout()
+        self.lbl_log_title = QLabel("实时日志")
+        self.lbl_log_title.setStyleSheet("font-weight: 600; color: #24292F;")
+        self.lbl_busy_status = QLabel("空闲")
+        self.lbl_busy_status.setStyleSheet("color: #57606A;")
+        self.btn_toggle_log = QPushButton("折叠日志")
+        self.btn_toggle_log.setFixedHeight(24)
+        self.btn_toggle_log.clicked.connect(self._toggle_log_panel)
+        self.btn_clear_log = QPushButton("清空")
+        self.btn_clear_log.setFixedHeight(24)
+        self.btn_clear_log.clicked.connect(lambda: self.log_view.clear())
+
+        log_bar.addWidget(self.lbl_log_title)
+        log_bar.addSpacing(12)
+        log_bar.addWidget(self.lbl_busy_status, stretch=1)
+        log_bar.addWidget(self.btn_clear_log)
+        log_bar.addWidget(self.btn_toggle_log)
+        log_layout.addLayout(log_bar)
+
+        self.log_view = QPlainTextEdit()
+        self.log_view.setObjectName("LogView")
+        self.log_view.setReadOnly(True)
+        self.log_view.setMaximumBlockCount(2000)
+        log_layout.addWidget(self.log_view)
+
+        splitter.addWidget(self.log_container)
+        splitter.setStretchFactor(0, 4)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([610, 150])
+        self._main_splitter = splitter
+        self._log_collapsed = False
+
+        self.nav_list.setCurrentRow(0)
+
+    def _on_nav_changed(self, idx: int) -> None:
+        self.pages.setCurrentIndex(idx)
+        if idx == 5:
+            self._refresh_snapshots_table()
+
+    def _toggle_log_panel(self) -> None:
+        self._log_collapsed = not self._log_collapsed
+        self.log_view.setVisible(not self._log_collapsed)
+        self.btn_toggle_log.setText("展开日志" if self._log_collapsed else "折叠日志")
+        if self._log_collapsed:
+            self.log_container.setMaximumHeight(36)
+        else:
+            self.log_container.setMaximumHeight(16777215)
+            self._main_splitter.setSizes([600, 160])
+
+    def append_log(self, message: str) -> None:
+        ts = datetime.now().strftime("%H:%M:%S")
+        self.log_view.appendPlainText(f"[{ts}] {message}")
+
+    def _start_worker(
+        self,
+        desc: str,
+        fn: Callable[..., Any],
+        on_done: Callable[[Any], None],
+        on_error: Optional[Callable[[str], None]] = None,
+        on_progress: Optional[Callable[[int, int, str], None]] = None,
+    ) -> WorkerThread:
+        self.lbl_busy_status.setText(f"正在执行：{desc} ...")
+        self.append_log(f"开始：{desc}")
+        worker = WorkerThread(fn)
+        worker.log_signal.connect(self.append_log)
+        if on_progress is not None:
+            worker.progress_signal.connect(on_progress)
+
+        def _cleanup() -> None:
+            if worker in self._workers:
+                self._workers.remove(worker)
+            if not self._workers:
+                self.lbl_busy_status.setText("空闲")
+
+        def _handle_done(res: Any) -> None:
+            _cleanup()
+            on_done(res)
+
+        def _handle_error(err: str) -> None:
+            _cleanup()
+            self.append_log(f"[ERROR] {desc}失败：{err}")
+            if on_error:
+                on_error(err)
+            else:
+                QMessageBox.warning(self, "执行失败", f"{desc}失败：\n{err}")
+
+        worker.done_signal.connect(_handle_done)
+        worker.error_signal.connect(_handle_error)
+        self._workers.append(worker)
+        worker.start()
+        return worker
+
+    # ------------------------------------------------------------------
+    # 页 1：环境与硬件体检
+    # ------------------------------------------------------------------
+    def _build_page_env(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(14, 12, 14, 10)
+        layout.setSpacing(10)
+
+        header = QHBoxLayout()
+        title = QLabel("环境与硬件体检")
+        title.setStyleSheet("font-size: 13pt; font-weight: 600;")
+        self.btn_rescan_env = QPushButton("重新全面体检")
+        self.btn_rescan_env.setObjectName("PrimaryBtn")
+        self.btn_rescan_env.clicked.connect(self.run_env_scan)
+        header.addWidget(title)
+        header.addStretch()
+        header.addWidget(self.btn_rescan_env)
+        layout.addLayout(header)
+
+        # 基础路径摘要
+        summary_box = QGroupBox("系统环境摘要（只读检测）")
+        form = QGridLayout(summary_box)
+        self.lbl_vscode_info = QLabel("待扫描")
+        self.lbl_settings_info = QLabel("待扫描")
+        self.lbl_keil_info = QLabel("待扫描")
+        self.lbl_proxy_info = QLabel("待扫描")
+        for lbl in (self.lbl_vscode_info, self.lbl_settings_info, self.lbl_keil_info, self.lbl_proxy_info):
+            lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+
+        form.addWidget(QLabel("VS Code："), 0, 0)
+        form.addWidget(self.lbl_vscode_info, 0, 1)
+        form.addWidget(QLabel("配置路径："), 1, 0)
+        form.addWidget(self.lbl_settings_info, 1, 1)
+        form.addWidget(QLabel("Keil MDK："), 2, 0)
+        form.addWidget(self.lbl_keil_info, 2, 1)
+        form.addWidget(QLabel("系统代理："), 3, 0)
+        form.addWidget(self.lbl_proxy_info, 3, 1)
+        form.setColumnStretch(1, 1)
+        layout.addWidget(summary_box)
+
+        # 工具链与 PATH 冲突表
+        tools_box = QGroupBox("核心工具链与 PATH 冲突检测")
+        tools_layout = QVBoxLayout(tools_box)
+        self.tbl_tools = QTableWidget(0, 5)
+        self.tbl_tools.setHorizontalHeaderLabels(["工具", "状态", "版本", "当前命中路径", "诊断与冲突说明"])
+        self.tbl_tools.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.tbl_tools.setAlternatingRowColors(True)
+        self.tbl_tools.verticalHeader().setVisible(False)
+        hdr = self.tbl_tools.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        tools_layout.addWidget(self.tbl_tools)
+        layout.addWidget(tools_box, stretch=3)
+
+        # 下半区：硬件表 + OpenOCD 握手测试
+        hw_row = QHBoxLayout()
+
+        hw_box = QGroupBox("已接入 USB 下载器与串口 (COMx)")
+        hw_layout = QVBoxLayout(hw_box)
+        self.tbl_hw = QTableWidget(0, 3)
+        self.tbl_hw.setHorizontalHeaderLabels(["类型", "设备名称", "端口 / 推荐配置"])
+        self.tbl_hw.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.tbl_hw.verticalHeader().setVisible(False)
+        hw_hdr = self.tbl_hw.horizontalHeader()
+        hw_hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        hw_hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        hw_hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        hw_layout.addWidget(self.tbl_hw)
+        hw_row.addWidget(hw_box, stretch=3)
+
+        ocd_box = QGroupBox("一键 OpenOCD 硬件握手测试")
+        ocd_layout = QFormLayout(ocd_box)
+        self.ed_handshake_ocd = QLineEdit()
+        self.ed_handshake_ocd.setPlaceholderText("自动填充检测到的完整版 openocd.exe")
+        self.cb_handshake_iface = QComboBox()
+        self.cb_handshake_iface.addItems([
+            "interface/cmsis-dap.cfg",
+            "interface/stlink.cfg",
+            "interface/jlink.cfg",
+        ])
+        self.cb_handshake_target = QComboBox()
+        self.cb_handshake_target.addItems([
+            "target/stm32h7x.cfg",
+            "target/stm32f4x.cfg",
+            "target/stm32f1x.cfg",
+            "target/stm32g4x.cfg",
+            "target/stm32l4x.cfg",
+            "target/stm32f7x.cfg",
+        ])
+        self.btn_handshake = QPushButton("执行硬件握手测试")
+        self.btn_handshake.setObjectName("PrimaryBtn")
+        self.btn_handshake.clicked.connect(self._run_openocd_handshake)
+        self.lbl_handshake_result = QLabel("尚未测试")
+        self.lbl_handshake_result.setWordWrap(True)
+
+        ocd_layout.addRow("OpenOCD：", self.ed_handshake_ocd)
+        ocd_layout.addRow("下载器：", self.cb_handshake_iface)
+        ocd_layout.addRow("目标芯片：", self.cb_handshake_target)
+        ocd_layout.addRow("", self.btn_handshake)
+        ocd_layout.addRow("诊断结果：", self.lbl_handshake_result)
+        hw_row.addWidget(ocd_box, stretch=2)
+
+        layout.addLayout(hw_row, stretch=2)
+        return page
+
+    def run_env_scan(self) -> None:
+        self.btn_rescan_env.setEnabled(False)
+
+        def _done(report: EnvironmentReport) -> None:
+            self.btn_rescan_env.setEnabled(True)
+            self.env_report = report
+            self._render_env_report(report)
+            self._sync_detected_paths_to_forms(report)
+            self.append_log("环境与硬件体检完成。")
+
+        def _err(msg: str) -> None:
+            self.btn_rescan_env.setEnabled(True)
+            QMessageBox.warning(self, "体检失败", msg)
+
+        self._start_worker("环境与硬件体检", scan_environment, _done, _err)
+
+    def _render_env_report(self, report: EnvironmentReport) -> None:
+        if report.vscode.found:
+            self.lbl_vscode_info.setText(f"已安装：{report.vscode.code_cmd}")
+        else:
+            self.lbl_vscode_info.setText("未检测到 code.cmd")
+        self.lbl_settings_info.setText(
+            f"settings.json: {report.vscode.settings_json} | keybindings.json: {report.vscode.keybindings_json}"
+        )
+
+        if report.keil.found:
+            self.lbl_keil_info.setText(
+                f"{report.keil.mdk_root} | cpackget: {report.keil.cpackget_exe or '未找到'} | Packs: {report.keil.packs_dir}"
+            )
+        else:
+            self.lbl_keil_info.setText(report.keil.note)
+
+        if report.proxy.enabled and report.proxy.url:
+            self.lbl_proxy_info.setText(f"已启用（只读检测）：{report.proxy.url}")
+        else:
+            self.lbl_proxy_info.setText("未启用系统代理（直连）")
+
+        status_text_map = {
+            "ok": "正常",
+            "warning": "警告",
+            "conflict": "冲突/异常",
+            "missing": "缺失",
+        }
+        self.tbl_tools.setRowCount(len(report.tools))
+        for row, tool in enumerate(report.tools):
+            it_name = QTableWidgetItem(tool.name)
+            it_status = QTableWidgetItem(status_text_map.get(tool.status, tool.status))
+            _set_status_item(it_status, tool.status)
+            it_ver = QTableWidgetItem(tool.version or "-")
+            it_path = QTableWidgetItem(tool.active_path or "未命中")
+
+            notes = list(tool.issues)
+            if not notes and tool.candidates:
+                active = next((c for c in tool.candidates if c.active), tool.candidates[0])
+                notes.append(active.note or f"来源：{active.source}")
+            it_note = QTableWidgetItem("；".join(notes))
+            if tool.status in ("conflict", "missing"):
+                it_note.setForeground(QColor("#CF222E"))
+
+            for col, it in enumerate((it_name, it_status, it_ver, it_path, it_note)):
+                self.tbl_tools.setItem(row, col, it)
+
+        hw_rows = report.probes + report.com_ports
+        self.tbl_hw.setRowCount(len(hw_rows))
+        for row, dev in enumerate(hw_rows):
+            self.tbl_hw.setItem(row, 0, QTableWidgetItem(dev.kind))
+            self.tbl_hw.setItem(row, 1, QTableWidgetItem(dev.name))
+            extra = dev.port or dev.recommended_interface
+            self.tbl_hw.setItem(row, 2, QTableWidgetItem(extra))
+
+    def _sync_detected_paths_to_forms(self, report: EnvironmentReport) -> None:
+        # 代理自动同步到下载页
+        if report.proxy.enabled and report.proxy.url:
+            self.chk_proxy_enable.setChecked(True)
+            if not self.ed_proxy_url.text().strip():
+                self.ed_proxy_url.setText(report.proxy.url)
+        else:
+            self.chk_proxy_enable.setChecked(False)
+
+        # 挑选最佳工具路径（OpenOCD 优先选非 conflict 完整版）
+        tool_map = {t.name: t for t in report.tools}
+        best_ocd = ""
+        ocd_tool = tool_map.get("openocd")
+        if ocd_tool:
+            good_cands = [c for c in ocd_tool.candidates if c.status == "ok"]
+            best_ocd = good_cands[0].path if good_cands else ocd_tool.active_path
+
+        if best_ocd:
+            if not self.ed_handshake_ocd.text().strip():
+                self.ed_handshake_ocd.setText(best_ocd)
+            if not self.ed_cfg_openocd.text().strip():
+                self.ed_cfg_openocd.setText(best_ocd)
+
+        if tool_map.get("clangd") and tool_map["clangd"].active_path and not self.ed_cfg_clangd.text().strip():
+            self.ed_cfg_clangd.setText(tool_map["clangd"].active_path)
+        if tool_map.get("ninja") and tool_map["ninja"].active_path and not self.ed_cfg_ninja.text().strip():
+            self.ed_cfg_ninja.setText(tool_map["ninja"].active_path)
+        if tool_map.get("arm-none-eabi-gcc") and tool_map["arm-none-eabi-gcc"].active_path:
+            gcc_bin = str(Path(tool_map["arm-none-eabi-gcc"].active_path).parent)
+            if not self.ed_cfg_arm_bin.text().strip():
+                self.ed_cfg_arm_bin.setText(gcc_bin)
+
+        if report.keil.cpackget_exe:
+            self.ed_cpackget_path.setText(report.keil.cpackget_exe)
+
+        # 按检测到的首个下载器设置默认接口
+        if report.probes:
+            first_iface = report.probes[0].recommended_interface
+            idx = self.cb_handshake_iface.findText(first_iface)
+            if idx >= 0:
+                self.cb_handshake_iface.setCurrentIndex(idx)
+            if "stlink" in first_iface:
+                self.cb_keil_probe.setCurrentText("ST-Link")
+                self.cb_proj_probe.setCurrentText("ST-Link")
+            else:
+                self.cb_keil_probe.setCurrentText("DAP-Link")
+                self.cb_proj_probe.setCurrentText("DAP-Link")
+
+    def _run_openocd_handshake(self) -> None:
+        ocd = self.ed_handshake_ocd.text().strip()
+        iface = self.cb_handshake_iface.currentText().strip()
+        target = self.cb_handshake_target.currentText().strip()
+        if not ocd:
+            QMessageBox.information(self, "提示", "请先填写或扫描 OpenOCD 路径。")
+            return
+        self.btn_handshake.setEnabled(False)
+        self.lbl_handshake_result.setText("正在执行 OpenOCD 探测...")
+
+        def _done(res) -> None:
+            self.btn_handshake.setEnabled(True)
+            color = {"CONNECTED": "#1A7F37", "PROBE_ONLY": "#9A6700"}.get(res.status, "#CF222E")
+            self.lbl_handshake_result.setStyleSheet(f"color: {color}; font-weight: 600;")
+            self.lbl_handshake_result.setText(f"{res.summary}\n{res.detail}")
+            self.append_log(f"OpenOCD 握手结果 [{res.status}]：{res.summary}")
+            if res.raw_output:
+                self.append_log(res.raw_output)
+
+        def _err(msg: str) -> None:
+            self.btn_handshake.setEnabled(True)
+            self.lbl_handshake_result.setText(f"测试异常：{msg}")
+
+        self._start_worker(
+            "OpenOCD 硬件握手测试",
+            lambda: test_openocd_handshake(ocd, iface, target),
+            _done,
+            _err,
+        )
+
+    # ------------------------------------------------------------------
+    # 页 2：VS Code 插件管理
+    # ------------------------------------------------------------------
+    def _build_page_extensions(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(14, 12, 14, 10)
+        layout.setSpacing(10)
+
+        header = QHBoxLayout()
+        title = QLabel("VS Code 插件管理")
+        title.setStyleSheet("font-size: 13pt; font-weight: 600;")
+        header.addWidget(title)
+        header.addStretch()
+        layout.addLayout(header)
+
+        bar = QHBoxLayout()
+        self.btn_scan_ext = QPushButton("刷新插件与孤儿目录")
+        self.btn_scan_ext.clicked.connect(self._scan_extensions_action)
+        self.btn_sel_conflict = QPushButton("勾选全部冲突与冗余")
+        self.btn_sel_conflict.clicked.connect(self._select_conflict_extensions)
+        self.btn_uninstall_ext = QPushButton("卸载已勾选插件")
+        self.btn_uninstall_ext.setObjectName("DangerBtn")
+        self.btn_uninstall_ext.clicked.connect(self._uninstall_selected_extensions)
+        self.btn_clean_orphans = QPushButton("一键清理孤儿目录")
+        self.btn_clean_orphans.setObjectName("DangerBtn")
+        self.btn_clean_orphans.clicked.connect(self._clean_orphan_dirs_action)
+        self.btn_install_bundle = QPushButton("一键安装 CMake + clangd + Cortex-Debug 全家桶")
+        self.btn_install_bundle.setObjectName("PrimaryBtn")
+        self.btn_install_bundle.clicked.connect(self._install_recommended_bundle)
+
+        for btn in (
+            self.btn_scan_ext,
+            self.btn_sel_conflict,
+            self.btn_uninstall_ext,
+            self.btn_clean_orphans,
+            self.btn_install_bundle,
+        ):
+            bar.addWidget(btn)
+        bar.addStretch()
+        layout.addLayout(bar)
+
+        self.tbl_ext = QTableWidget(0, 5)
+        self.tbl_ext.setHorizontalHeaderLabels(["选择", "插件 ID / 目录名", "版本", "分类", "嵌入式规则说明"])
+        self.tbl_ext.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.tbl_ext.setAlternatingRowColors(True)
+        self.tbl_ext.verticalHeader().setVisible(False)
+        hdr = self.tbl_ext.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        layout.addWidget(self.tbl_ext)
+
+        return page
+
+    def _get_vscode_paths(self) -> tuple[str, str]:
+        if self.env_report:
+            return self.env_report.vscode.code_cmd, self.env_report.vscode.extensions_dir
+        from core.env_scanner import detect_vscode
+
+        vc = detect_vscode()
+        return vc.code_cmd, vc.extensions_dir
+
+    def _scan_extensions_action(self) -> None:
+        code_cmd, ext_dir = self._get_vscode_paths()
+        if not code_cmd:
+            QMessageBox.warning(self, "提示", "未检测到 VS Code (code.cmd)，请先在体检页确认安装路径。")
+            return
+
+        def _done(items: list[ExtensionItem]) -> None:
+            self.ext_items = items
+            self._render_extensions_table(items)
+            orphans = sum(1 for i in items if i.category == "orphan")
+            conflicts = sum(1 for i in items if i.category == "conflict")
+            self.append_log(f"插件扫描完成：共 {len(items)} 项（冲突 {conflicts} 项，孤儿目录 {orphans} 个）。")
+
+        self._start_worker("扫描 VS Code 插件与孤儿目录", lambda: scan_extensions(code_cmd, ext_dir), _done)
+
+    def _render_extensions_table(self, items: list[ExtensionItem]) -> None:
+        cat_labels = {
+            "recommended": "推荐保留",
+            "conflict": "与 clangd 冲突",
+            "redundant": "重复冗余",
+            "orphan": "孤儿目录",
+            "normal": "常规",
+        }
+        self.tbl_ext.setRowCount(len(items))
+        for row, item in enumerate(items):
+            chk_item = QTableWidgetItem()
+            chk_item.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
+            chk_item.setCheckState(Qt.CheckState.Unchecked)
+            self.tbl_ext.setItem(row, 0, chk_item)
+            self.tbl_ext.setItem(row, 1, QTableWidgetItem(item.ext_id))
+            self.tbl_ext.setItem(row, 2, QTableWidgetItem(item.version))
+            cat_it = QTableWidgetItem(cat_labels.get(item.category, item.category))
+            _set_status_item(cat_it, item.category)
+            self.tbl_ext.setItem(row, 3, cat_it)
+            self.tbl_ext.setItem(row, 4, QTableWidgetItem(item.note))
+
+    def _select_conflict_extensions(self) -> None:
+        for row, item in enumerate(self.ext_items):
+            cell = self.tbl_ext.item(row, 0)
+            if cell is None:
+                continue
+            if item.category in ("conflict", "redundant"):
+                cell.setCheckState(Qt.CheckState.Checked)
+
+    def _uninstall_selected_extensions(self) -> None:
+        code_cmd, _ = self._get_vscode_paths()
+        if not code_cmd:
+            return
+        targets = []
+        for row, item in enumerate(self.ext_items):
+            cell = self.tbl_ext.item(row, 0)
+            if cell and cell.checkState() == Qt.CheckState.Checked and item.category != "orphan":
+                targets.append(item.ext_id)
+        if not targets:
+            QMessageBox.information(self, "提示", "请先勾选要卸载的激活插件（孤儿目录请使用清理孤儿按钮）。")
+            return
+        reply = QMessageBox.question(
+            self,
+            "确认卸载",
+            f"确定卸载以下 {len(targets)} 个插件？\n" + "\n".join(targets),
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        worker_ref: dict[str, WorkerThread] = {}
+
+        def _task():
+            return uninstall_extensions(code_cmd, targets, log_cb=lambda m: worker_ref["w"].log_signal.emit(m))
+
+        def _done(_res) -> None:
+            self._scan_extensions_action()
+
+        worker_ref["w"] = self._start_worker(f"批量卸载 {len(targets)} 个插件", _task, _done)
+
+    def _clean_orphan_dirs_action(self) -> None:
+        _, ext_dir = self._get_vscode_paths()
+        orphans = [item.location for item in self.ext_items if item.category == "orphan" and item.location]
+        if not orphans:
+            QMessageBox.information(self, "提示", "当前未发现孤儿插件目录（可先点击刷新扫描）。")
+            return
+        reply = QMessageBox.question(
+            self,
+            "确认清理孤儿目录",
+            f"发现 {len(orphans)} 个未在 extensions.json 中注册的残留目录，确定删除？\n"
+            + "\n".join(Path(p).name for p in orphans[:10]),
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        worker_ref: dict[str, WorkerThread] = {}
+
+        def _task():
+            return clean_orphan_dirs(ext_dir, orphans, log_cb=lambda m: worker_ref["w"].log_signal.emit(m))
+
+        worker_ref["w"] = self._start_worker("清理孤儿插件目录", _task, lambda _r: self._scan_extensions_action())
+
+    def _install_recommended_bundle(self) -> None:
+        code_cmd, _ = self._get_vscode_paths()
+        if not code_cmd:
+            QMessageBox.warning(self, "提示", "未检测到 VS Code (code.cmd)。")
+            return
+        ext_ids = [ext_id for ext_id, _ in RECOMMENDED_BUNDLE]
+        worker_ref: dict[str, WorkerThread] = {}
+
+        def _task():
+            return install_extensions(code_cmd, ext_ids, log_cb=lambda m: worker_ref["w"].log_signal.emit(m))
+
+        worker_ref["w"] = self._start_worker(
+            "安装 CMake + clangd + Cortex-Debug 全家桶",
+            _task,
+            lambda _r: self._scan_extensions_action(),
+        )
+
+    # ------------------------------------------------------------------
+    # 页 3：工具链与离线包
+    # ------------------------------------------------------------------
+    def _build_page_downloader(self) -> QWidget:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(14, 12, 14, 10)
+        layout.setSpacing(10)
+
+        title = QLabel("工具链下载、User PATH 前置与离线包管理")
+        title.setStyleSheet("font-size: 13pt; font-weight: 600;")
+        layout.addWidget(title)
+
+        # 目录与代理设置
+        cfg_box = QGroupBox("安装目录与网络代理")
+        cfg_grid = QGridLayout(cfg_box)
+        self.ed_install_root = QLineEdit(r"E:\Tools")
+        btn_browse_root = QPushButton("选择目录...")
+        btn_browse_root.clicked.connect(self._browse_install_root)
+
+        self.chk_proxy_enable = QCheckBox("启用代理")
+        self.ed_proxy_url = QLineEdit()
+        self.ed_proxy_url.setPlaceholderText("例如 http://127.0.0.1:7890（留空或取消勾选则直连）")
+
+        cfg_grid.addWidget(QLabel("安装根目录："), 0, 0)
+        cfg_grid.addWidget(self.ed_install_root, 0, 1)
+        cfg_grid.addWidget(btn_browse_root, 0, 2)
+        cfg_grid.addWidget(self.chk_proxy_enable, 1, 0)
+        cfg_grid.addWidget(self.ed_proxy_url, 1, 1, 1, 2)
+        cfg_grid.setColumnStretch(1, 1)
+        layout.addWidget(cfg_box)
+
+        # 工具链下载表
+        tc_box = QGroupBox("核心工具链下载解压（解压至自定义根目录，绝不硬编码 C 盘）")
+        tc_layout = QVBoxLayout(tc_box)
+
+        self.tbl_dl = QTableWidget(len(TOOLCHAIN_CATALOG), 4)
+        self.tbl_dl.setHorizontalHeaderLabels(["选择", "工具名称", "版本策略", "说明"])
+        self.tbl_dl.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.tbl_dl.verticalHeader().setVisible(False)
+        hdr = self.tbl_dl.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+
+        for row, spec in enumerate(TOOLCHAIN_CATALOG):
+            chk = QTableWidgetItem()
+            chk.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
+            chk.setCheckState(Qt.CheckState.Unchecked)
+            self.tbl_dl.setItem(row, 0, chk)
+            self.tbl_dl.setItem(row, 1, QTableWidgetItem(spec.display_name))
+            self.tbl_dl.setItem(row, 2, QTableWidgetItem(spec.version))
+            self.tbl_dl.setItem(row, 3, QTableWidgetItem(spec.description))
+        self.tbl_dl.setFixedHeight(195)
+        tc_layout.addWidget(self.tbl_dl)
+
+        dl_bar = QHBoxLayout()
+        self.btn_dl_selected = QPushButton("下载并解压勾选工具")
+        self.btn_dl_selected.setObjectName("PrimaryBtn")
+        self.btn_dl_selected.clicked.connect(self._download_selected_tools)
+        self.btn_prepend_path = QPushButton("将检测/已装工具 bin 前置写入 User PATH（自动备份）")
+        self.btn_prepend_path.clicked.connect(self._prepend_user_path_action)
+        dl_bar.addWidget(self.btn_dl_selected)
+        dl_bar.addWidget(self.btn_prepend_path)
+        dl_bar.addStretch()
+        tc_layout.addLayout(dl_bar)
+
+        prog_row = QHBoxLayout()
+        self.dl_progress = QProgressBar()
+        self.dl_progress.setValue(0)
+        self.lbl_dl_speed = QLabel("就绪")
+        self.lbl_dl_speed.setFixedWidth(180)
+        prog_row.addWidget(self.dl_progress, stretch=1)
+        prog_row.addWidget(self.lbl_dl_speed)
+        tc_layout.addLayout(prog_row)
+        layout.addWidget(tc_box)
+
+        # 下半双栏：独立 SVD 库 + Keil Pack 离线镜像安装
+        bottom_row = QHBoxLayout()
+
+        svd_box = QGroupBox("免 Keil 独立 .svd 芯片寄存器库（cmsis-svd-data）")
+        svd_layout = QFormLayout(svd_box)
+        self.cb_svd_chip = QComboBox()
+        self.cb_svd_chip.setEditable(True)
+        self.cb_svd_chip.addItems(list(SVD_CATALOG.keys()))
+        self.btn_dl_svd = QPushButton("拉取 .svd 到 <根目录>\\svd\\")
+        self.btn_dl_svd.setObjectName("PrimaryBtn")
+        self.btn_dl_svd.clicked.connect(self._download_svd_action)
+        self.lbl_svd_status = QLabel("支持手输或下拉选择芯片型号，供 Cortex-Debug 外设视图使用。")
+        self.lbl_svd_status.setWordWrap(True)
+        svd_layout.addRow("芯片型号：", self.cb_svd_chip)
+        svd_layout.addRow("", self.btn_dl_svd)
+        svd_layout.addRow("状态：", self.lbl_svd_status)
+        bottom_row.addWidget(svd_box, stretch=1)
+
+        pack_box = QGroupBox("Keil Pack 镜像离线安装（绕过 keilpack.azureedge.net 超时）")
+        pack_layout = QFormLayout(pack_box)
+        self.cb_pack_family = QComboBox()
+        self.cb_pack_family.addItems(list(KEIL_PACK_REPOS.keys()))
+        self.ed_cpackget_path = QLineEdit()
+        self.ed_cpackget_path.setPlaceholderText("自动填充 Keil cpackget.exe（如无则仅下载 .pack）")
+        self.btn_dl_pack = QPushButton("从 Arm GitHub 拉取并 cpackget 离线安装")
+        self.btn_dl_pack.setObjectName("PrimaryBtn")
+        self.btn_dl_pack.clicked.connect(self._download_keil_pack_action)
+        pack_layout.addRow("STM32 系列：", self.cb_pack_family)
+        pack_layout.addRow("cpackget.exe：", self.ed_cpackget_path)
+        pack_layout.addRow("", self.btn_dl_pack)
+        bottom_row.addWidget(pack_box, stretch=1)
+
+        layout.addLayout(bottom_row)
+        layout.addStretch()
+
+        scroll.setWidget(page)
+        return scroll
+
+    def _current_proxy_url(self) -> str:
+        if not self.chk_proxy_enable.isChecked():
+            return ""
+        return self.ed_proxy_url.text().strip()
+
+    def _browse_install_root(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(self, "选择工具安装根目录", self.ed_install_root.text() or "E:\\")
+        if chosen:
+            self.ed_install_root.setText(chosen)
+
+    def _on_download_progress(self, downloaded: int, total: int, speed: str) -> None:
+        if total > 0:
+            pct = int(downloaded * 100 / total)
+            self.dl_progress.setRange(0, 100)
+            self.dl_progress.setValue(min(pct, 100))
+            self.lbl_dl_speed.setText(f"{downloaded / 1048576:.1f}/{total / 1048576:.1f} MB ({speed})")
+        else:
+            self.dl_progress.setRange(0, 0)
+            self.lbl_dl_speed.setText(f"{downloaded / 1048576:.1f} MB ({speed})")
+
+    def _download_selected_tools(self) -> None:
+        selected_specs = []
+        for row, spec in enumerate(TOOLCHAIN_CATALOG):
+            it = self.tbl_dl.item(row, 0)
+            if it and it.checkState() == Qt.CheckState.Checked:
+                selected_specs.append(spec)
+        if not selected_specs:
+            QMessageBox.information(self, "提示", "请先勾选要下载的工具链。")
+            return
+
+        install_root = self.ed_install_root.text().strip() or r"E:\Tools"
+        proxy = self._current_proxy_url()
+        worker_ref: dict[str, WorkerThread] = {}
+
+        def _task() -> dict[str, str]:
+            installed: dict[str, str] = {}
+            for spec in selected_specs:
+                bin_dir = download_and_install_tool(
+                    spec=spec,
+                    install_root=install_root,
+                    proxy_url=proxy,
+                    progress_cb=lambda d, t, s: worker_ref["w"].progress_signal.emit(d, t, s),
+                    log_cb=lambda m: worker_ref["w"].log_signal.emit(m),
+                )
+                installed[spec.key] = str(bin_dir)
+            return installed
+
+        def _done(installed: dict[str, str]) -> None:
+            self.installed_tool_bins.update(installed)
+            self.dl_progress.setRange(0, 100)
+            self.dl_progress.setValue(100)
+            self.lbl_dl_speed.setText("下载解压完成")
+            QMessageBox.information(
+                self,
+                "安装完成",
+                "已完成以下工具解压（可点击前置写入 User PATH）：\n"
+                + "\n".join(f"{k}: {v}" for k, v in installed.items()),
+            )
+
+        worker_ref["w"] = self._start_worker(
+            f"下载工具链 ({len(selected_specs)} 项)",
+            _task,
+            _done,
+            on_progress=self._on_download_progress,
+        )
+
+    def _prepend_user_path_action(self) -> None:
+        dirs = list(self.installed_tool_bins.values())
+        # 若本次未新下载，则自动收集安装根目录下已存在的可执行文件 bin 目录或体检命中的完整版 OpenOCD
+        if not dirs:
+            root = Path(self.ed_install_root.text().strip() or r"E:\Tools")
+            if root.is_dir():
+                for spec in TOOLCHAIN_CATALOG:
+                    sub = root / spec.target_subdir
+                    if sub.is_dir():
+                        for exe in sub.rglob(spec.expected_exe):
+                            dirs.append(str(exe.parent.resolve()))
+                            break
+        if not dirs:
+            QMessageBox.information(
+                self,
+                "提示",
+                f"在 {self.ed_install_root.text()} 下未发现待前置的工具 bin 目录，请先下载工具或确认根目录。",
+            )
+            return
+
+        reply = QMessageBox.question(
+            self,
+            "确认前置写入当前用户 User PATH",
+            "将自动备份现有 User PATH，并把以下目录前置（不删除原有路径，不修改 Machine PATH）：\n\n"
+            + "\n".join(dirs),
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        try:
+            snap_id, _ = prepend_dirs_to_user_path(dirs, self.backup_mgr)
+            self.append_log(f"User PATH 前置写入完成（备份快照：{snap_id}），新开终端/VS Code 生效。")
+            self._refresh_snapshots_table()
+            QMessageBox.information(self, "成功", f"已前置写入 User PATH，并保存快照 {snap_id}。")
+        except Exception as exc:
+            self.append_log(f"[ERROR] User PATH 写入失败：{exc}")
+            QMessageBox.warning(self, "写入失败", str(exc))
+
+    def _download_svd_action(self) -> None:
+        chip = self.cb_svd_chip.currentText().strip()
+        if not chip:
+            return
+        install_root = self.ed_install_root.text().strip() or r"E:\Tools"
+        proxy = self._current_proxy_url()
+        worker_ref: dict[str, WorkerThread] = {}
+
+        def _task() -> Path:
+            return download_svd_file(
+                chip_model=chip,
+                install_root=install_root,
+                proxy_url=proxy,
+                progress_cb=lambda d, t, s: worker_ref["w"].progress_signal.emit(d, t, s),
+                log_cb=lambda m: worker_ref["w"].log_signal.emit(m),
+            )
+
+        def _done(dest: Path) -> None:
+            self.dl_progress.setRange(0, 100)
+            self.dl_progress.setValue(100)
+            self.lbl_svd_status.setText(f"已保存：{dest}")
+            self.ed_proj_svd.setText(str(dest))
+
+        worker_ref["w"] = self._start_worker(
+            f"下载 {chip} SVD 寄存器定义",
+            _task,
+            _done,
+            on_progress=self._on_download_progress,
+        )
+
+    def _download_keil_pack_action(self) -> None:
+        family = self.cb_pack_family.currentText().strip()
+        install_root = self.ed_install_root.text().strip() or r"E:\Tools"
+        cpackget = self.ed_cpackget_path.text().strip()
+        proxy = self._current_proxy_url()
+        worker_ref: dict[str, WorkerThread] = {}
+
+        def _task():
+            return download_and_install_keil_pack(
+                pack_family=family,
+                install_root=install_root,
+                cpackget_exe=cpackget,
+                proxy_url=proxy,
+                progress_cb=lambda d, t, s: worker_ref["w"].progress_signal.emit(d, t, s),
+                log_cb=lambda m: worker_ref["w"].log_signal.emit(m),
+            )
+
+        def _done(res) -> None:
+            pack_path, msg = res
+            self.dl_progress.setRange(0, 100)
+            self.dl_progress.setValue(100)
+            QMessageBox.information(self, "Keil Pack 完成", f"包路径：{pack_path}\n\n{msg}")
+
+        worker_ref["w"] = self._start_worker(
+            f"下载并离线安装 {family}",
+            _task,
+            _done,
+            on_progress=self._on_download_progress,
+        )
+
+    # ------------------------------------------------------------------
+    # 页 4：VS Code 体感配置、快捷键与战队预设
+    # ------------------------------------------------------------------
+    def _build_page_vscode_config(self) -> QWidget:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(14, 12, 14, 10)
+        layout.setSpacing(10)
+
+        title = QLabel("VS Code 体感配置、Keil 快捷键与战队预设")
+        title.setStyleSheet("font-size: 13pt; font-weight: 600;")
+        layout.addWidget(title)
+
+        # 路径配置
+        path_box = QGroupBox("核心工具路径（自动从体检结果填充，可手动覆盖）")
+        pform = QFormLayout(path_box)
+        self.ed_cfg_clangd = QLineEdit()
+        self.ed_cfg_ninja = QLineEdit()
+        self.ed_cfg_openocd = QLineEdit()
+        self.ed_cfg_arm_bin = QLineEdit()
+        pform.addRow("clangd.path：", self.ed_cfg_clangd)
+        pform.addRow("CMAKE_MAKE_PROGRAM (ninja)：", self.ed_cfg_ninja)
+        pform.addRow("cortex-debug.openocdPath：", self.ed_cfg_openocd)
+        pform.addRow("arm-none-eabi bin 目录：", self.ed_cfg_arm_bin)
+        layout.addWidget(path_box)
+
+        # 勾选配置项
+        opts_box = QGroupBox("全局 settings.json 体感配置项（JSONC 容错合并，严格保留原有全部无关字段）")
+        opts_layout = QVBoxLayout(opts_box)
+        self.chk_opt_clangd = QCheckBox(
+            "配置 clangd.path 与嵌入式参数（--background-index / --header-insertion=never / --query-driver / build/Debug）"
+        )
+        self.chk_opt_cmake = QCheckBox("开启 cmake.configureOnOpen 并绑定 Ninja 为 CMAKE_MAKE_PROGRAM")
+        self.chk_opt_debug = QCheckBox("配置 cortex-debug.openocdPath 与 armToolchainPath")
+        self.chk_opt_icon = QCheckBox("修复 material-icon-theme.opacity = 1")
+        self.chk_opt_enc = QCheckBox("关闭 files.autoGuessEncoding（避免中文注释乱码）")
+        self.chk_opt_smooth = QCheckBox("开启丝滑滚动与丝滑光标动画（smoothScrolling / cursorSmoothCaretAnimation）")
+        self.chk_opt_bracket = QCheckBox("开启彩色括号配对（editor.bracketPairColorization.enabled）")
+        self.chk_opt_sticky = QCheckBox("开启函数粘性顶部栏（editor.stickyScroll.enabled）")
+
+        for chk in (
+            self.chk_opt_clangd,
+            self.chk_opt_cmake,
+            self.chk_opt_debug,
+            self.chk_opt_icon,
+            self.chk_opt_enc,
+            self.chk_opt_smooth,
+            self.chk_opt_bracket,
+            self.chk_opt_sticky,
+        ):
+            chk.setChecked(True)
+            opts_layout.addWidget(chk)
+
+        btn_apply_settings = QPushButton("应用勾选配置到全局 settings.json（自动备份）")
+        btn_apply_settings.setObjectName("PrimaryBtn")
+        btn_apply_settings.clicked.connect(self._apply_vscode_settings_action)
+        opts_layout.addWidget(btn_apply_settings, alignment=Qt.AlignmentFlag.AlignLeft)
+        layout.addWidget(opts_box)
+
+        # 快捷键 + 战队预设
+        bottom = QHBoxLayout()
+
+        kb_box = QGroupBox("Keil 肌肉记忆快捷键（keybindings.json，不覆盖冲突）")
+        kb_layout = QFormLayout(kb_box)
+        self.cb_keil_probe = QComboBox()
+        self.cb_keil_probe.addItems(["DAP-Link", "ST-Link"])
+        btn_bind_keys = QPushButton("一键绑定 F7 编译 / F8 编译并烧录")
+        btn_bind_keys.setObjectName("PrimaryBtn")
+        btn_bind_keys.clicked.connect(self._apply_keybindings_action)
+        kb_layout.addRow("F8 默认下载器：", self.cb_keil_probe)
+        kb_layout.addRow("", btn_bind_keys)
+        bottom.addWidget(kb_box, stretch=1)
+
+        preset_box = QGroupBox("战队标准预设（导入 / 导出 .json）")
+        preset_layout = QVBoxLayout(preset_box)
+        self.ed_preset_name = QLineEdit("STM32-Team-Standard")
+        preset_row = QHBoxLayout()
+        btn_export_preset = QPushButton("导出战队预设 (.json)")
+        btn_export_preset.clicked.connect(self._export_preset_action)
+        btn_import_preset = QPushButton("导入战队预设 (.json)")
+        btn_import_preset.clicked.connect(self._import_preset_action)
+        preset_row.addWidget(btn_export_preset)
+        preset_row.addWidget(btn_import_preset)
+        preset_layout.addWidget(QLabel("预设名称："))
+        preset_layout.addWidget(self.ed_preset_name)
+        preset_layout.addLayout(preset_row)
+        bottom.addWidget(preset_box, stretch=1)
+
+        layout.addLayout(bottom)
+        layout.addStretch()
+        scroll.setWidget(page)
+        return scroll
+
+    def _collect_settings_options(self) -> SettingsOptions:
+        return SettingsOptions(
+            apply_clangd=self.chk_opt_clangd.isChecked(),
+            apply_cmake_ninja=self.chk_opt_cmake.isChecked(),
+            apply_cortex_debug=self.chk_opt_debug.isChecked(),
+            apply_material_icon_fix=self.chk_opt_icon.isChecked(),
+            apply_disable_auto_guess_encoding=self.chk_opt_enc.isChecked(),
+            apply_smooth_ui=self.chk_opt_smooth.isChecked(),
+            apply_bracket_color=self.chk_opt_bracket.isChecked(),
+            apply_sticky_scroll=self.chk_opt_sticky.isChecked(),
+        )
+
+    def _apply_vscode_settings_action(self) -> None:
+        from core.env_scanner import detect_vscode
+
+        vc = self.env_report.vscode if self.env_report else detect_vscode()
+        opts = self._collect_settings_options()
+        hints = ToolchainPathHints(
+            clangd_path=self.ed_cfg_clangd.text().strip(),
+            ninja_path=self.ed_cfg_ninja.text().strip(),
+            openocd_path=self.ed_cfg_openocd.text().strip(),
+            arm_gcc_bin_dir=self.ed_cfg_arm_bin.text().strip(),
+        )
+        try:
+            snap_id, keys = apply_vscode_settings(vc.settings_json, opts, hints, self.backup_mgr)
+            self.append_log(f"已更新 settings.json（快照 {snap_id}，更新 {len(keys)} 项：{', '.join(keys)}）")
+            self._refresh_snapshots_table()
+            QMessageBox.information(
+                self,
+                "配置成功",
+                f"已安全写入 {vc.settings_json}\n自动备份快照：{snap_id}\n更新键数：{len(keys)}（原无关字段已完整保留）",
+            )
+        except Exception as exc:
+            self.append_log(f"[ERROR] 写入 settings.json 失败：{exc}")
+            QMessageBox.warning(self, "写入失败", str(exc))
+
+    def _apply_keybindings_action(self) -> None:
+        from core.env_scanner import detect_vscode
+
+        vc = self.env_report.vscode if self.env_report else detect_vscode()
+        probe = "stlink" if self.cb_keil_probe.currentText() == "ST-Link" else "cmsis-dap"
+        try:
+            snap_id, applied, conflicts = apply_keil_keybindings(vc.keybindings_json, probe, self.backup_mgr)
+            for msg in applied + conflicts:
+                self.append_log(f"快捷键：{msg}")
+            self._refresh_snapshots_table()
+            QMessageBox.information(
+                self,
+                "快捷键配置结果",
+                f"快照：{snap_id}\n\n" + "\n".join(applied + conflicts),
+            )
+        except Exception as exc:
+            self.append_log(f"[ERROR] 写入 keybindings.json 失败：{exc}")
+            QMessageBox.warning(self, "写入失败", str(exc))
+
+    def _export_preset_action(self) -> None:
+        dest, _ = QFileDialog.getSaveFileName(
+            self,
+            "导出战队标准预设",
+            str(self.app_dir / f"{self.ed_preset_name.text().strip() or 'team_preset'}.json"),
+            "JSON (*.json)",
+        )
+        if not dest:
+            return
+        from dataclasses import asdict
+
+        preset = TeamPreset(
+            preset_name=self.ed_preset_name.text().strip() or "STM32-Team-Standard",
+            tools_root=self.ed_install_root.text().strip() or r"E:\Tools",
+            proxy_enabled=self.chk_proxy_enable.isChecked(),
+            proxy_url=self.ed_proxy_url.text().strip(),
+            probe_type="stlink" if self.cb_keil_probe.currentText() == "ST-Link" else "cmsis-dap",
+            settings_options=asdict(self._collect_settings_options()),
+        )
+        export_team_preset(preset, dest)
+        self.append_log(f"已导出战队预设：{dest}")
+        QMessageBox.information(self, "导出成功", f"预设已保存至：\n{dest}")
+
+    def _import_preset_action(self) -> None:
+        src, _ = QFileDialog.getOpenFileName(self, "导入战队标准预设", str(self.app_dir), "JSON (*.json)")
+        if not src:
+            return
+        try:
+            preset = import_team_preset(src)
+            self.ed_preset_name.setText(preset.preset_name)
+            self.ed_install_root.setText(preset.tools_root)
+            self.chk_proxy_enable.setChecked(preset.proxy_enabled)
+            self.ed_proxy_url.setText(preset.proxy_url)
+            self.cb_keil_probe.setCurrentText("ST-Link" if preset.probe_type == "stlink" else "DAP-Link")
+
+            opts = preset.settings_options
+            self.chk_opt_clangd.setChecked(opts.get("apply_clangd", True))
+            self.chk_opt_cmake.setChecked(opts.get("apply_cmake_ninja", True))
+            self.chk_opt_debug.setChecked(opts.get("apply_cortex_debug", True))
+            self.chk_opt_icon.setChecked(opts.get("apply_material_icon_fix", True))
+            self.chk_opt_enc.setChecked(opts.get("apply_disable_auto_guess_encoding", True))
+            self.chk_opt_smooth.setChecked(opts.get("apply_smooth_ui", True))
+            self.chk_opt_bracket.setChecked(opts.get("apply_bracket_color", True))
+            self.chk_opt_sticky.setChecked(opts.get("apply_sticky_scroll", True))
+
+            self.append_log(f"已导入战队预设：{preset.preset_name}（{src}）")
+            QMessageBox.information(
+                self,
+                "导入成功",
+                f"已加载预设「{preset.preset_name}」到当前界面，点击对应“应用”按钮即可生效。",
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "导入失败", str(exc))
+
+    # ------------------------------------------------------------------
+    # 页 5：工程配置与 Keil → CMake 迁移
+    # ------------------------------------------------------------------
+    def _build_page_project(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(14, 12, 14, 10)
+        layout.setSpacing(8)
+
+        title = QLabel("工程配置、STM32H7 体检与 Keil 迁移")
+        title.setStyleSheet("font-size: 13pt; font-weight: 600;")
+        layout.addWidget(title)
+
+        tabs = QTabWidget()
+        tabs.addTab(self._build_subtab_cmake_config(), "CubeMX CMake 一键配置")
+        tabs.addTab(self._build_subtab_h7_audit(), "STM32H7 链接脚本与 ELF DMA 体检")
+        tabs.addTab(self._build_subtab_keil_migrate(), "旧 Keil (.uvprojx) 解析与迁移")
+        layout.addWidget(tabs)
+        return page
+
+    def _build_subtab_cmake_config(self) -> QWidget:
+        w = QWidget()
+        layout = QVBoxLayout(w)
+        layout.setContentsMargins(12, 12, 12, 12)
+
+        grid = QGridLayout()
+        self.ed_proj_dir = QLineEdit()
+        self.ed_proj_dir.setPlaceholderText("选择 CubeMX 生成的 CMake 工程根目录（含 CMakeLists.txt）")
+        btn_pick_proj = QPushButton("浏览工程...")
+        btn_pick_proj.clicked.connect(self._browse_cmake_project)
+
+        self.ed_proj_name = QLineEdit()
+        self.ed_proj_chip = QLineEdit()
+        self.ed_proj_user_dirs = QLineEdit("User,App,BSP")
+        self.cb_proj_probe = QComboBox()
+        self.cb_proj_probe.addItems(["DAP-Link", "ST-Link"])
+        self.ed_proj_svd = QLineEdit()
+        self.ed_proj_svd.setPlaceholderText("可选，留空自动在工具库/Packs中匹配 .svd")
+
+        grid.addWidget(QLabel("CMake 工程目录："), 0, 0)
+        grid.addWidget(self.ed_proj_dir, 0, 1)
+        grid.addWidget(btn_pick_proj, 0, 2)
+        grid.addWidget(QLabel("工程目标名："), 1, 0)
+        grid.addWidget(self.ed_proj_name, 1, 1, 1, 2)
+        grid.addWidget(QLabel("芯片型号："), 2, 0)
+        grid.addWidget(self.ed_proj_chip, 2, 1, 1, 2)
+        grid.addWidget(QLabel("自建源码目录："), 3, 0)
+        grid.addWidget(self.ed_proj_user_dirs, 3, 1, 1, 2)
+        grid.addWidget(QLabel("默认下载器："), 4, 0)
+        grid.addWidget(self.cb_proj_probe, 4, 1, 1, 2)
+        grid.addWidget(QLabel("SVD 路径："), 5, 0)
+        grid.addWidget(self.ed_proj_svd, 5, 1, 1, 2)
+        grid.setColumnStretch(1, 1)
+        layout.addLayout(grid)
+
+        self.chk_gen_cmake_inject = QCheckBox("自动扫描自建目录 .c/.h 合并写入 CMakeLists.txt")
+        self.chk_gen_clangd = QCheckBox("生成 .clangd（自动屏蔽 Drivers/.* 孤立头文件假报错）")
+        self.chk_gen_vscode = QCheckBox("生成 .vscode/tasks.json 与 launch.json（默认开启 liveWatch + SVD）")
+        for c in (self.chk_gen_cmake_inject, self.chk_gen_clangd, self.chk_gen_vscode):
+            c.setChecked(True)
+            layout.addWidget(c)
+
+        btn_run_proj = QPushButton("一键执行 CubeMX CMake 工程配置")
+        btn_run_proj.setObjectName("PrimaryBtn")
+        btn_run_proj.clicked.connect(self._apply_cmake_project_config)
+        layout.addWidget(btn_run_proj, alignment=Qt.AlignmentFlag.AlignLeft)
+        layout.addStretch()
+        return w
+
+    def _browse_cmake_project(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(self, "选择 CubeMX CMake 工程目录", r"E:\Gemini_Project")
+        if not chosen:
+            return
+        self.ed_proj_dir.setText(chosen)
+        name, chip = detect_project_name_and_chip(chosen)
+        self.ed_proj_name.setText(name)
+        self.ed_proj_chip.setText(chip)
+
+        search_roots = [Path(self.ed_install_root.text().strip() or r"E:\Tools") / "svd"]
+        if self.env_report and self.env_report.keil.packs_dir:
+            search_roots.append(Path(self.env_report.keil.packs_dir))
+        svd = find_svd_for_chip(chip, search_roots)
+        if svd:
+            self.ed_proj_svd.setText(svd)
+
+    def _apply_cmake_project_config(self) -> None:
+        proj_dir = self.ed_proj_dir.text().strip()
+        if not proj_dir or not Path(proj_dir).is_dir():
+            QMessageBox.warning(self, "提示", "请先选择有效的 CubeMX CMake 工程目录。")
+            return
+
+        name = self.ed_proj_name.text().strip() or detect_project_name_and_chip(proj_dir)[0]
+        chip = self.ed_proj_chip.text().strip() or detect_project_name_and_chip(proj_dir)[1]
+        user_dirs = tuple(x.strip() for x in self.ed_proj_user_dirs.text().split(",") if x.strip())
+        probe = "stlink" if self.cb_proj_probe.currentText() == "ST-Link" else "cmsis-dap"
+        ocd = self.ed_cfg_openocd.text().strip() or self.ed_handshake_ocd.text().strip()
+        svd = self.ed_proj_svd.text().strip()
+
+        summary_lines: list[str] = []
+        try:
+            if self.chk_gen_cmake_inject.isChecked():
+                srcs, incs = scan_user_sources(proj_dir, user_dirs=user_dirs)
+                res = inject_cmake_lists(
+                    Path(proj_dir) / "CMakeLists.txt",
+                    srcs,
+                    incs,
+                    backup_mgr=self.backup_mgr,
+                )
+                summary_lines.append(
+                    f"CMakeLists.txt：扫描 {len(srcs)} 个源文件 / {len(incs)} 个头文件目录，"
+                    f"新增 {len(res['added_sources'])} 源码、{len(res['added_includes'])} 包含目录。"
+                )
+
+            if self.chk_gen_clangd.isChecked():
+                p = generate_clangd_for_cmake(proj_dir, backup_mgr=self.backup_mgr)
+                summary_lines.append(f"已生成 .clangd：{p}")
+
+            if self.chk_gen_vscode.isChecked():
+                t_path, l_path = generate_vscode_tasks_and_launch(
+                    project_dir=proj_dir,
+                    project_name=name,
+                    openocd_path=ocd,
+                    target_cfg=guess_openocd_target(chip),
+                    probe_type=probe,
+                    svd_path=svd,
+                    backup_mgr=self.backup_mgr,
+                )
+                summary_lines.append(f"已生成调试与烧录配置：{t_path.name}, {l_path.name}")
+
+            for line in summary_lines:
+                self.append_log(line)
+            self._refresh_snapshots_table()
+            QMessageBox.information(self, "配置完成", "\n".join(summary_lines))
+        except Exception as exc:
+            self.append_log(f"[ERROR] 工程配置失败：{exc}")
+            QMessageBox.warning(self, "配置失败", str(exc))
+
+    def _build_subtab_h7_audit(self) -> QWidget:
+        w = QWidget()
+        layout = QVBoxLayout(w)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(10)
+
+        ld_box = QGroupBox("1. STM32H7 链接脚本 (.ld) `.ram_d2` 段体检与修补")
+        ld_grid = QGridLayout(ld_box)
+        self.ed_h7_ld = QLineEdit()
+        self.ed_h7_ld.setPlaceholderText("选择 STM32H7xx_FLASH.ld")
+        btn_pick_ld = QPushButton("选择 .ld...")
+        btn_pick_ld.clicked.connect(self._browse_h7_ld)
+        btn_check_ld = QPushButton("体检 .ld")
+        btn_check_ld.clicked.connect(self._check_h7_ld_action)
+        btn_patch_ld = QPushButton("一键补入 .ram_d2 段")
+        btn_patch_ld.setObjectName("PrimaryBtn")
+        btn_patch_ld.clicked.connect(self._patch_h7_ld_action)
+        self.lbl_h7_ld_status = QLabel("尚未体检")
+        self.lbl_h7_ld_status.setWordWrap(True)
+
+        ld_grid.addWidget(QLabel("链接脚本："), 0, 0)
+        ld_grid.addWidget(self.ed_h7_ld, 0, 1)
+        ld_grid.addWidget(btn_pick_ld, 0, 2)
+        ld_grid.addWidget(btn_check_ld, 0, 3)
+        ld_grid.addWidget(btn_patch_ld, 0, 4)
+        ld_grid.addWidget(self.lbl_h7_ld_status, 1, 0, 1, 5)
+        ld_grid.setColumnStretch(1, 1)
+        layout.addWidget(ld_box)
+
+        elf_box = QGroupBox("2. ELF 符号表 DMA 缓冲落区审计（检测误落 DTCMRAM 0x2000xxxx 与 D-Cache 提示）")
+        elf_layout = QVBoxLayout(elf_box)
+        elf_row = QHBoxLayout()
+        self.ed_h7_elf = QLineEdit()
+        self.ed_h7_elf.setPlaceholderText("选择 build/Debug/*.elf")
+        btn_pick_elf = QPushButton("选择 .elf...")
+        btn_pick_elf.clicked.connect(self._browse_h7_elf)
+        btn_audit_elf = QPushButton("解析 ELF 符号表")
+        btn_audit_elf.setObjectName("PrimaryBtn")
+        btn_audit_elf.clicked.connect(self._audit_elf_action)
+        elf_row.addWidget(QLabel("ELF 文件："))
+        elf_row.addWidget(self.ed_h7_elf, stretch=1)
+        elf_row.addWidget(btn_pick_elf)
+        elf_row.addWidget(btn_audit_elf)
+        elf_layout.addLayout(elf_row)
+
+        self.lbl_elf_summary = QLabel("等待选择 .elf 并解析。")
+        self.lbl_elf_summary.setWordWrap(True)
+        elf_layout.addWidget(self.lbl_elf_summary)
+
+        self.tbl_elf_risks = QTableWidget(0, 5)
+        self.tbl_elf_risks.setHorizontalHeaderLabels(["风险", "符号名", "地址", "大小 (B)", "区域与说明"])
+        self.tbl_elf_risks.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.tbl_elf_risks.verticalHeader().setVisible(False)
+        hdr = self.tbl_elf_risks.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        elf_layout.addWidget(self.tbl_elf_risks)
+        layout.addWidget(elf_box, stretch=1)
+        return w
+
+    def _browse_h7_ld(self) -> None:
+        chosen, _ = QFileDialog.getOpenFileName(self, "选择 STM32H7 链接脚本", r"E:\Gemini_Project", "Linker Script (*.ld)")
+        if chosen:
+            self.ed_h7_ld.setText(chosen)
+            self._check_h7_ld_action()
+
+    def _check_h7_ld_action(self) -> None:
+        ld = self.ed_h7_ld.text().strip()
+        if not ld:
+            return
+        res = inspect_h7_linker_script(ld)
+        color = "#1A7F37" if res.has_ram_d2_section else ("#CF222E" if res.is_h7 else "#57606A")
+        self.lbl_h7_ld_status.setStyleSheet(f"color: {color}; font-weight: 600;")
+        self.lbl_h7_ld_status.setText(res.message)
+        self.append_log(f"H7 .ld 体检：{res.message}")
+
+    def _patch_h7_ld_action(self) -> None:
+        ld = self.ed_h7_ld.text().strip()
+        if not ld:
+            return
+        ok, msg = patch_h7_linker_script(ld, backup_mgr=self.backup_mgr)
+        self.append_log(f"H7 .ld 修补：{msg}")
+        self._check_h7_ld_action()
+        self._refresh_snapshots_table()
+        QMessageBox.information(self, "修补结果", msg)
+
+    def _browse_h7_elf(self) -> None:
+        chosen, _ = QFileDialog.getOpenFileName(self, "选择 ELF 文件", r"E:\Gemini_Project", "ELF (*.elf)")
+        if chosen:
+            self.ed_h7_elf.setText(chosen)
+
+    def _audit_elf_action(self) -> None:
+        elf = self.ed_h7_elf.text().strip()
+        if not elf:
+            return
+        gcc_bin = self.ed_cfg_arm_bin.text().strip()
+        nm_path = str(Path(gcc_bin) / "arm-none-eabi-nm.exe") if gcc_bin else ""
+        if not nm_path or not Path(nm_path).is_file():
+            QMessageBox.warning(self, "提示", "未找到 arm-none-eabi-nm.exe，请先检查工具链体检页。")
+            return
+        try:
+            res = analyze_elf_dma_risks(elf, nm_path)
+            self.lbl_elf_summary.setText(f"{res.summary}\n{res.advice}")
+            all_rows = res.dtcm_risks + res.ram_d2_buffers
+            self.tbl_elf_risks.setRowCount(len(all_rows))
+            for r_idx, sym in enumerate(all_rows):
+                it_lv = QTableWidgetItem(sym.risk_level)
+                _set_status_item(it_lv, sym.risk_level)
+                self.tbl_elf_risks.setItem(r_idx, 0, it_lv)
+                self.tbl_elf_risks.setItem(r_idx, 1, QTableWidgetItem(sym.name))
+                self.tbl_elf_risks.setItem(r_idx, 2, QTableWidgetItem(f"0x{sym.address:08X}"))
+                self.tbl_elf_risks.setItem(r_idx, 3, QTableWidgetItem(str(sym.size)))
+                self.tbl_elf_risks.setItem(r_idx, 4, QTableWidgetItem(f"[{sym.region}] {sym.reason}"))
+            self.append_log(f"ELF 审计完成：{res.summary}")
+        except Exception as exc:
+            QMessageBox.warning(self, "解析失败", str(exc))
+
+    def _build_subtab_keil_migrate(self) -> QWidget:
+        w = QWidget()
+        layout = QVBoxLayout(w)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(10)
+
+        top_row = QHBoxLayout()
+        self.ed_uvprojx = QLineEdit()
+        self.ed_uvprojx.setPlaceholderText("选择旧 Keil 工程的 .uvprojx 文件")
+        btn_pick_uv = QPushButton("选择 .uvprojx...")
+        btn_pick_uv.clicked.connect(self._browse_uvprojx)
+        btn_parse_uv = QPushButton("解析 Keil 工程")
+        btn_parse_uv.setObjectName("PrimaryBtn")
+        btn_parse_uv.clicked.connect(self._parse_uvprojx_action)
+        top_row.addWidget(QLabel("Keil 工程："))
+        top_row.addWidget(self.ed_uvprojx, stretch=1)
+        top_row.addWidget(btn_pick_uv)
+        top_row.addWidget(btn_parse_uv)
+        layout.addLayout(top_row)
+
+        self.txt_uv_summary = QPlainTextEdit()
+        self.txt_uv_summary.setReadOnly(True)
+        self.txt_uv_summary.setPlaceholderText("点击“解析 Keil 工程”查看芯片型号、宏定义、业务源码清单及跳过提示...")
+        layout.addWidget(self.txt_uv_summary, stretch=1)
+
+        mode_row = QHBoxLayout()
+
+        mode_a = QGroupBox("模式 A（零侵入）：仅在旧 Keil 工程根目录生成 .clangd")
+        ma_layout = QVBoxLayout(mode_a)
+        ma_layout.addWidget(QLabel("不改动 Keil 原结构，让老工程在 VS Code 中实现 0 红线毫秒跳转。"))
+        btn_mode_a = QPushButton("执行模式 A：生成旧工程 .clangd")
+        btn_mode_a.setObjectName("PrimaryBtn")
+        btn_mode_a.clicked.connect(self._run_keil_mode_a)
+        ma_layout.addWidget(btn_mode_a, alignment=Qt.AlignmentFlag.AlignLeft)
+        mode_row.addWidget(mode_a, stretch=1)
+
+        mode_b = QGroupBox("模式 B（迁入 CMake）：将业务 .c / 头文件 / 宏合并入新 CMakeLists.txt")
+        mb_layout = QVBoxLayout(mode_b)
+        mb_notice = QLabel("安全说明：严禁硬转 Keil .sct 链接脚本与 ARMCC 启动汇编，请先用 CubeMX 生成新 CMake 骨架。")
+        mb_notice.setWordWrap(True)
+        mb_notice.setStyleSheet("color: #9A6700;")
+        mb_pick_row = QHBoxLayout()
+        self.ed_target_cmake = QLineEdit()
+        self.ed_target_cmake.setPlaceholderText("选择目标 CubeMX CMakeLists.txt")
+        btn_pick_cmake = QPushButton("浏览...")
+        btn_pick_cmake.clicked.connect(self._browse_target_cmake)
+        mb_pick_row.addWidget(self.ed_target_cmake, stretch=1)
+        mb_pick_row.addWidget(btn_pick_cmake)
+        btn_mode_b = QPushButton("执行模式 B：合并写入目标 CMakeLists.txt")
+        btn_mode_b.setObjectName("PrimaryBtn")
+        btn_mode_b.clicked.connect(self._run_keil_mode_b)
+
+        mb_layout.addWidget(mb_notice)
+        mb_layout.addLayout(mb_pick_row)
+        mb_layout.addWidget(btn_mode_b, alignment=Qt.AlignmentFlag.AlignLeft)
+        mode_row.addWidget(mode_b, stretch=1)
+
+        layout.addLayout(mode_row)
+        return w
+
+    def _browse_uvprojx(self) -> None:
+        chosen, _ = QFileDialog.getOpenFileName(self, "选择 Keil .uvprojx", r"E:\Gemini_Project", "Keil Project (*.uvprojx)")
+        if chosen:
+            self.ed_uvprojx.setText(chosen)
+            self._parse_uvprojx_action()
+
+    def _browse_target_cmake(self) -> None:
+        chosen, _ = QFileDialog.getOpenFileName(self, "选择目标 CMakeLists.txt", r"E:\Gemini_Project", "CMakeLists.txt (CMakeLists.txt)")
+        if chosen:
+            self.ed_target_cmake.setText(chosen)
+
+    def _parse_uvprojx_action(self) -> None:
+        uv = self.ed_uvprojx.text().strip()
+        if not uv:
+            return
+        try:
+            info = parse_uvprojx(uv)
+            self.parsed_uvprojx = info
+            lines = [
+                f"工程根目录：{info.project_root}",
+                f"Target：{info.target_name} | 芯片：{info.device} | mcpu：{info.mcpu} | OpenOCD：{info.openocd_target}",
+                f"宏定义 ({len(info.defines)})：{', '.join(info.defines)}",
+                f"Include 目录 ({len(info.include_paths)})：",
+                *[f"  - {p}" for p in info.include_paths],
+                f"识别到业务源码 ({len(info.user_sources)} / 全部 {len(info.all_sources)})：",
+                *[f"  - {s}" for s in info.user_sources],
+            ]
+            if info.warnings:
+                lines.append("\n迁移提示与跳过警告：")
+                lines.extend(f"  [!] {w}" for w in info.warnings)
+            if info.skipped_files:
+                lines.append("已跳过的 Keil 专属文件：")
+                lines.extend(f"  - {sf}" for sf in info.skipped_files)
+            self.txt_uv_summary.setPlainText("\n".join(lines))
+            self.append_log(f"Keil 工程解析成功：{info.device}（业务源码 {len(info.user_sources)} 个）")
+        except Exception as exc:
+            QMessageBox.warning(self, "解析失败", str(exc))
+
+    def _run_keil_mode_a(self) -> None:
+        if self.parsed_uvprojx is None:
+            self._parse_uvprojx_action()
+        if self.parsed_uvprojx is None:
+            return
+        gcc_bin = self.ed_cfg_arm_bin.text().strip()
+        gcc_exe = str(Path(gcc_bin) / "arm-none-eabi-gcc.exe") if gcc_bin else ""
+        try:
+            out_path = generate_clangd_for_keil_mode_a(
+                self.parsed_uvprojx,
+                arm_gcc_exe=gcc_exe,
+                backup_mgr=self.backup_mgr,
+            )
+            self.append_log(f"模式 A 完成：已生成 {out_path}")
+            self._refresh_snapshots_table()
+            QMessageBox.information(self, "模式 A 完成", f"已在旧工程根目录生成 .clangd：\n{out_path}")
+        except Exception as exc:
+            QMessageBox.warning(self, "生成失败", str(exc))
+
+    def _run_keil_mode_b(self) -> None:
+        if self.parsed_uvprojx is None:
+            self._parse_uvprojx_action()
+        if self.parsed_uvprojx is None:
+            return
+        cmake_path = self.ed_target_cmake.text().strip()
+        if not cmake_path or not Path(cmake_path).is_file():
+            QMessageBox.warning(self, "提示", "请先选择目标 CubeMX 生成的新 CMakeLists.txt。")
+            return
+        try:
+            res = migrate_keil_to_cmake_mode_b(self.parsed_uvprojx, cmake_path, backup_mgr=self.backup_mgr)
+            msg = (
+                f"已合并写入：{cmake_path}\n"
+                f"新增业务源码：{len(res['added_sources'])} 个\n"
+                f"新增头文件目录：{len(res['added_includes'])} 个\n"
+                f"新增宏定义：{len(res['added_defines'])} 个\n"
+                f"已跳过 Keil 专属文件：{len(res['skipped_files'])} 个（不硬转 .sct / 启动汇编）"
+            )
+            self.append_log(msg.replace("\n", " | "))
+            self._refresh_snapshots_table()
+            QMessageBox.information(self, "模式 B 完成", msg)
+        except Exception as exc:
+            QMessageBox.warning(self, "迁移失败", str(exc))
+
+    # ------------------------------------------------------------------
+    # 页 6：备份回滚与快照管理
+    # ------------------------------------------------------------------
+    def _build_page_backup(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(14, 12, 14, 10)
+        layout.setSpacing(10)
+
+        header = QHBoxLayout()
+        title = QLabel("配置快照备份与一键回滚")
+        title.setStyleSheet("font-size: 13pt; font-weight: 600;")
+        btn_refresh = QPushButton("刷新快照")
+        btn_refresh.clicked.connect(self._refresh_snapshots_table)
+        btn_restore = QPushButton("一键还原选中快照")
+        btn_restore.setObjectName("PrimaryBtn")
+        btn_restore.clicked.connect(self._restore_selected_snapshot)
+        btn_open_dir = QPushButton("打开备份目录")
+        btn_open_dir.clicked.connect(self._open_backup_dir)
+
+        header.addWidget(title)
+        header.addStretch()
+        header.addWidget(btn_refresh)
+        header.addWidget(btn_restore)
+        header.addWidget(btn_open_dir)
+        layout.addLayout(header)
+
+        self.tbl_snaps = QTableWidget(0, 5)
+        self.tbl_snaps.setHorizontalHeaderLabels(["快照时间", "类型", "标签", "目标路径", "说明"])
+        self.tbl_snaps.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.tbl_snaps.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.tbl_snaps.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.tbl_snaps.verticalHeader().setVisible(False)
+        hdr = self.tbl_snaps.horizontalHeader()
+        hdr.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        layout.addWidget(self.tbl_snaps)
+
+        self._snapshots_cache = []
+        return page
+
+    def _refresh_snapshots_table(self) -> None:
+        snaps = self.backup_mgr.list_snapshots()
+        self._snapshots_cache = snaps
+        self.tbl_snaps.setRowCount(len(snaps))
+        for row, snap in enumerate(snaps):
+            self.tbl_snaps.setItem(row, 0, QTableWidgetItem(snap.timestamp))
+            self.tbl_snaps.setItem(row, 1, QTableWidgetItem("User PATH" if snap.kind == "user_path" else "文件"))
+            self.tbl_snaps.setItem(row, 2, QTableWidgetItem(snap.tag))
+            self.tbl_snaps.setItem(row, 3, QTableWidgetItem(snap.target))
+            self.tbl_snaps.setItem(row, 4, QTableWidgetItem(snap.description))
+
+    def _restore_selected_snapshot(self) -> None:
+        row = self.tbl_snaps.currentRow()
+        if row < 0 or row >= len(self._snapshots_cache):
+            QMessageBox.information(self, "提示", "请先在列表中选择一条要还原的快照。")
+            return
+        snap = self._snapshots_cache[row]
+        reply = QMessageBox.question(
+            self,
+            "确认一键还原",
+            f"确定将目标还原至该快照状态？\n\n时间：{snap.timestamp}\n目标：{snap.target}\n说明：{snap.description}",
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            msg = self.backup_mgr.restore_snapshot(
+                snap.snapshot_id,
+                user_path_writer=set_user_path_via_dotnet,
+            )
+            self.append_log(f"还原成功：{msg}")
+            QMessageBox.information(self, "还原成功", msg)
+        except Exception as exc:
+            self.append_log(f"[ERROR] 快照还原失败：{exc}")
+            QMessageBox.warning(self, "还原失败", str(exc))
+
+    def _open_backup_dir(self) -> None:
+        self.backup_mgr.backup_root.mkdir(parents=True, exist_ok=True)
+        os.startfile(str(self.backup_mgr.backup_root))
