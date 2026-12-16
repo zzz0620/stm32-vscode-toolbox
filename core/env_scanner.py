@@ -13,6 +13,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
+from core.backup import read_jsonc_file
+
 try:
     import winreg
 except ImportError:  # pragma: no cover
@@ -369,9 +371,43 @@ def _extra_local_candidates(executable: str) -> list[Path]:
     return found
 
 
+def _vscode_settings_tool_candidates(tool_name: str, settings_path: str) -> list[Path]:
+    """只读读取 VS Code settings.json 中已配置的工具路径，作为本地候选补充。"""
+    if not settings_path or not Path(settings_path).is_file():
+        return []
+    try:
+        data = read_jsonc_file(settings_path, default={})
+    except Exception:
+        return []
+    if not isinstance(data, dict):
+        return []
+
+    raw_paths: list[str] = []
+    if tool_name == "clangd" and isinstance(data.get("clangd.path"), str):
+        raw_paths.append(data["clangd.path"])
+    elif tool_name == "openocd" and isinstance(data.get("cortex-debug.openocdPath"), str):
+        raw_paths.append(data["cortex-debug.openocdPath"])
+    elif tool_name == "ninja":
+        cmake_cfg = data.get("cmake.configureSettings")
+        if isinstance(cmake_cfg, dict) and isinstance(cmake_cfg.get("CMAKE_MAKE_PROGRAM"), str):
+            raw_paths.append(cmake_cfg["CMAKE_MAKE_PROGRAM"])
+    elif tool_name in ("arm-none-eabi-gcc", "arm-none-eabi-gdb"):
+        tc_dir = data.get("cortex-debug.armToolchainPath")
+        if isinstance(tc_dir, str) and tc_dir.strip():
+            raw_paths.append(str(Path(tc_dir) / f"{tool_name}.exe"))
+
+    found: list[Path] = []
+    for rp in raw_paths:
+        p = Path(rp.strip())
+        if p.is_file():
+            found.append(p)
+    return found
+
+
 def scan_toolchain(
     user_paths: Optional[list[str]] = None,
     machine_paths: Optional[list[str]] = None,
+    vscode_settings_path: str = "",
 ) -> list[ToolCheckResult]:
     """扫描核心嵌入式工具链命中路径、版本及 PATH 冲突。"""
     if user_paths is None or machine_paths is None:
@@ -436,11 +472,13 @@ def scan_toolchain(
                 if p_exe.is_file():
                     _add_candidate(p_exe, src_label)
 
-        # 2. 补充扫描常见本地目录（不标记为 PATH 生效）
+        # 2. 补充扫描 VS Code settings.json 已配路径与常见本地目录
+        for vs_p in _vscode_settings_tool_candidates(name, vscode_settings_path):
+            _add_candidate(vs_p, "VS Code Settings")
         for extra in _extra_local_candidates(exe):
             _add_candidate(extra, "Local Scan")
 
-        path_candidates = [c for c in candidates if c.source != "Local Scan"]
+        path_candidates = [c for c in candidates if c.source not in ("Local Scan", "VS Code Settings")]
         if path_candidates:
             path_candidates[0].active = True
             active_cand = path_candidates[0]
@@ -496,6 +534,7 @@ def scan_toolchain(
 def scan_hardware() -> tuple[list[HardwareDevice], list[HardwareDevice]]:
     """扫描本机已接入 USB 下载器（CMSIS-DAP / ST-Link / J-Link）与可用串口 COMx。"""
     ps_script = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
         "$items = Get-CimInstance Win32_PnPEntity -ErrorAction SilentlyContinue | "
         "Where-Object { $_.Status -eq 'OK' -and $_.Name } | "
         "Select-Object Name, PNPDeviceID; "
@@ -668,7 +707,11 @@ def scan_environment() -> EnvironmentReport:
     keil = detect_keil()
     proxy = detect_system_proxy()
     user_paths, machine_paths = get_env_paths()
-    tools = scan_toolchain(user_paths=user_paths, machine_paths=machine_paths)
+    tools = scan_toolchain(
+        user_paths=user_paths,
+        machine_paths=machine_paths,
+        vscode_settings_path=vscode.settings_json,
+    )
     probes, com_ports = scan_hardware()
     return EnvironmentReport(
         vscode=vscode,
