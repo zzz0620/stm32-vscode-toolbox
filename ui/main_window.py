@@ -12,8 +12,10 @@ from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QCheckBox,
     QComboBox,
+    QDialog,
     QFileDialog,
     QFormLayout,
     QFrame,
@@ -56,9 +58,12 @@ from core.downloader import (
 )
 from core.env_scanner import (
     EnvironmentReport,
+    HandshakeResult,
     KeilInstallation,
     compute_readiness_summary,
+    default_tools_root,
     detect_keil_installations,
+    generate_newcomer_acceptance_report,
     inspect_keil_directory,
     list_installed_keil_packs,
     list_local_svd_files,
@@ -83,21 +88,28 @@ from core.hpm_support import (
     detect_ses_installations,
     generate_hpm_vscode_project_config,
     generate_ses_clangd_and_compile_commands,
+    generate_ses_vscode_tasks_and_launch,
     inspect_hpm_sdk_dir,
 )
 from core.project_migrator import (
     ElfMemoryReport,
     FirmwareOpResult,
+    KeilGccCompatReport,
     ProjectHealthItem,
+    ProjectVerifyResult,
     UvprojxInfo,
     analyze_elf_dma_risks,
     analyze_elf_memory_usage,
+    build_cmsis_dsp_gcc_static_lib,
+    configure_shared_lib_clangd,
     detect_freertos_and_rtt,
     detect_project_name_and_chip,
     find_svd_for_chip,
     generate_clangd_for_cmake,
     generate_clangd_for_keil_mode_a,
+    generate_stm32_workspace_settings,
     generate_vscode_tasks_and_launch,
+    guess_mcpu,
     guess_openocd_target,
     inject_cmake_lists,
     inspect_h7_linker_script,
@@ -105,8 +117,11 @@ from core.project_migrator import (
     migrate_keil_to_cmake_mode_b,
     parse_uvprojx,
     patch_h7_linker_script,
+    read_shared_lib_clangd_target,
     run_openocd_firmware_op,
+    scan_keil_gcc_compatibility,
     scan_user_sources,
+    verify_project_build_and_clangd,
 )
 from core.vscode_config import (
     SETTINGS_OPTION_META,
@@ -262,6 +277,30 @@ QPlainTextEdit#LogView {
 """
 
 
+class DropLineEdit(QLineEdit):
+    """支持拖拽本地文件/目录填充路径的输入框。"""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.setAcceptDrops(True)
+
+    def dragEnterEvent(self, event) -> None:  # type: ignore[override]
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            super().dragEnterEvent(event)
+
+    def dropEvent(self, event) -> None:  # type: ignore[override]
+        urls = event.mimeData().urls()
+        if urls:
+            local = urls[0].toLocalFile()
+            if local:
+                self.setText(local)
+                event.acceptProposedAction()
+                return
+        super().dropEvent(event)
+
+
 class WorkerThread(QThread):
     """通用后台任务线程，避免扫描/下载/OpenOCD/卸载阻塞主界面。"""
 
@@ -270,15 +309,25 @@ class WorkerThread(QThread):
     done_signal = Signal(object)
     error_signal = Signal(str)
 
-    def __init__(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        fn: Callable[..., Any],
+        pass_emitters: bool = False,
+        *args: Any,
+        **kwargs: Any,
+    ) -> None:
         super().__init__()
         self._fn = fn
+        self._pass_emitters = pass_emitters
         self._args = args
         self._kwargs = kwargs
 
     def run(self) -> None:
         try:
-            result = self._fn(*self._args, **self._kwargs)
+            if self._pass_emitters:
+                result = self._fn(self.log_signal.emit, self.progress_signal.emit)
+            else:
+                result = self._fn(*self._args, **self._kwargs)
             self.done_signal.emit(result)
         except Exception as exc:
             self.error_signal.emit(str(exc))
@@ -312,13 +361,21 @@ class MainWindow(QMainWindow):
         self.resize(1180, 780)
         self.setMinimumSize(980, 660)
 
-        # 确定备份目录（放在程序所在目录下 backups/）
+        # 确定备份目录（优先程序所在目录 backups/；若程序位于只读目录则自动回退 LOCALAPPDATA）
         if getattr(sys, "frozen", False):
             self.app_dir = Path(sys.executable).resolve().parent
         else:
             self.app_dir = Path(__file__).resolve().parent.parent
-        self.backup_mgr = BackupManager(self.app_dir / "backups")
+        backup_fallback_note = ""
+        try:
+            self.backup_mgr = BackupManager(self.app_dir / "backups")
+        except OSError:
+            local_appdata = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local"))
+            fallback_dir = local_appdata / "STM32_VSCode_Toolbox" / "backups"
+            self.backup_mgr = BackupManager(fallback_dir)
+            backup_fallback_note = f"（程序目录不可写，备份已自动切换至 {fallback_dir}）"
 
+        self._default_tools_root = default_tools_root()
         self.env_report: Optional[EnvironmentReport] = None
         self.keil_installations: list[KeilInstallation] = []
         self.hpm_sdks: list[HpmSdkInstallation] = []
@@ -330,7 +387,9 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self.setStyleSheet(APP_STYLESHEET)
         self._refresh_snapshots_table()
-        self.append_log(f"工具箱就绪（工作目录：{self.app_dir}，备份目录：{self.backup_mgr.backup_root}）")
+        self.append_log(
+            f"工具箱就绪（工作目录：{self.app_dir}，备份目录：{self.backup_mgr.backup_root}）{backup_fallback_note}"
+        )
 
         if auto_scan:
             self.run_env_scan()
@@ -444,6 +503,44 @@ class MainWindow(QMainWindow):
         ts = datetime.now().strftime("%H:%M:%S")
         self.log_view.appendPlainText(f"[{ts}] {message}")
 
+    def _safe_dialog_dir(self, hint: str = "") -> str:
+        """返回存在的文件对话框起始目录（避免硬编码不存在的盘符）。"""
+        if hint:
+            p = Path(hint)
+            if p.is_dir():
+                return str(p)
+            if p.parent.is_dir():
+                return str(p.parent)
+        tools_p = Path(self.ed_install_root.text().strip() or self._default_tools_root) if hasattr(self, "ed_install_root") else Path(self._default_tools_root)
+        if tools_p.is_dir():
+            return str(tools_p)
+        return str(Path.home())
+
+    def closeEvent(self, event) -> None:  # type: ignore[override]
+        running = [w for w in list(self._workers) if w.isRunning()]
+        if running:
+            for w in running:
+                w.requestInterruption()
+            for w in running:
+                w.wait(2500)
+            still = [w for w in running if w.isRunning()]
+            if still:
+                reply = QMessageBox.question(
+                    self,
+                    "后台任务正在运行",
+                    f"当前仍有 {len(still)} 个后台任务（如下载/编译/扫描）尚未结束。\n"
+                    "选择「否」继续等待完成，或选择「是」强制关闭窗口。",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if reply != QMessageBox.StandardButton.Yes:
+                    event.ignore()
+                    return
+                for w in still:
+                    w.terminate()
+                    w.wait(1000)
+        super().closeEvent(event)
+
     def _start_worker(
         self,
         desc: str,
@@ -451,17 +548,26 @@ class MainWindow(QMainWindow):
         on_done: Callable[[Any], None],
         on_error: Optional[Callable[[str], None]] = None,
         on_progress: Optional[Callable[[int, int, str], None]] = None,
+        pass_emitters: bool = False,
+        disable_widgets: Optional[list[QWidget]] = None,
     ) -> WorkerThread:
         self.lbl_busy_status.setText(f"正在执行：{desc} ...")
         self.append_log(f"开始：{desc}")
-        worker = WorkerThread(fn)
+        widgets_to_restore = list(disable_widgets or [])
+        for wd in widgets_to_restore:
+            wd.setEnabled(False)
+
+        worker = WorkerThread(fn, pass_emitters=pass_emitters)
         worker.log_signal.connect(self.append_log)
         if on_progress is not None:
             worker.progress_signal.connect(on_progress)
 
         def _cleanup() -> None:
+            for wd in widgets_to_restore:
+                wd.setEnabled(True)
             if worker in self._workers:
                 self._workers.remove(worker)
+            worker.deleteLater()
             if not self._workers:
                 self.lbl_busy_status.setText("空闲")
 
@@ -495,13 +601,18 @@ class MainWindow(QMainWindow):
         header = QHBoxLayout()
         title = QLabel("环境与硬件体检")
         title.setStyleSheet("font-size: 13pt; font-weight: 600;")
+        self.btn_acceptance_report = QPushButton("生成新人验收单")
+        self.btn_acceptance_report.clicked.connect(self._open_acceptance_report_dialog)
         self.btn_rescan_env = QPushButton("重新全面体检")
         self.btn_rescan_env.setObjectName("PrimaryBtn")
         self.btn_rescan_env.clicked.connect(self.run_env_scan)
         header.addWidget(title)
         header.addStretch()
+        header.addWidget(self.btn_acceptance_report)
         header.addWidget(self.btn_rescan_env)
         layout.addLayout(header)
+        self._last_handshake_result: Optional[HandshakeResult] = None
+        self._last_elf_report: Optional[ElfMemoryReport] = None
 
         # 5 项环境就绪总览条（一眼看清能否开工及下一步）
         readiness_row = QHBoxLayout()
@@ -747,20 +858,46 @@ class MainWindow(QMainWindow):
             good_cands = [c for c in ocd_tool.candidates if c.status == "ok"]
             best_ocd = good_cands[0].path if good_cands else ocd_tool.active_path
 
-        if best_ocd:
-            if not self.ed_handshake_ocd.text().strip():
-                self.ed_handshake_ocd.setText(best_ocd)
-            if not self.ed_cfg_openocd.text().strip():
-                self.ed_cfg_openocd.setText(best_ocd)
+        cfg_edits = [
+            self.ed_cfg_clangd,
+            self.ed_cfg_ninja,
+            self.ed_cfg_openocd,
+            self.ed_cfg_arm_bin,
+            self.ed_cfg_segger_embuild,
+            self.ed_cfg_riscv_gdb,
+            self.ed_cfg_default_svd,
+        ]
+        for ed in cfg_edits:
+            ed.blockSignals(True)
+        try:
+            if best_ocd:
+                if not self.ed_handshake_ocd.text().strip():
+                    self.ed_handshake_ocd.setText(best_ocd)
+                if not self.ed_cfg_openocd.text().strip():
+                    self.ed_cfg_openocd.setText(best_ocd)
 
-        if tool_map.get("clangd") and tool_map["clangd"].active_path and not self.ed_cfg_clangd.text().strip():
-            self.ed_cfg_clangd.setText(tool_map["clangd"].active_path)
-        if tool_map.get("ninja") and tool_map["ninja"].active_path and not self.ed_cfg_ninja.text().strip():
-            self.ed_cfg_ninja.setText(tool_map["ninja"].active_path)
-        if tool_map.get("arm-none-eabi-gcc") and tool_map["arm-none-eabi-gcc"].active_path:
-            gcc_bin = str(Path(tool_map["arm-none-eabi-gcc"].active_path).parent)
-            if not self.ed_cfg_arm_bin.text().strip():
-                self.ed_cfg_arm_bin.setText(gcc_bin)
+            if tool_map.get("clangd") and tool_map["clangd"].active_path and not self.ed_cfg_clangd.text().strip():
+                self.ed_cfg_clangd.setText(tool_map["clangd"].active_path)
+            if tool_map.get("ninja") and tool_map["ninja"].active_path and not self.ed_cfg_ninja.text().strip():
+                self.ed_cfg_ninja.setText(tool_map["ninja"].active_path)
+            if tool_map.get("arm-none-eabi-gcc") and tool_map["arm-none-eabi-gcc"].active_path:
+                gcc_bin = str(Path(tool_map["arm-none-eabi-gcc"].active_path).parent)
+                if not self.ed_cfg_arm_bin.text().strip():
+                    self.ed_cfg_arm_bin.setText(gcc_bin)
+
+            if not self.ed_cfg_riscv_gdb.text().strip():
+                for sdk in report.hpm_sdks:
+                    if sdk.gdb_exe:
+                        self.ed_cfg_riscv_gdb.setText(sdk.gdb_exe)
+                        break
+            if not self.ed_cfg_default_svd.text().strip():
+                svd_local_dir = Path(self.ed_install_root.text().strip() or self._default_tools_root) / "svd"
+                svd_hit = find_svd_for_chip("STM32F407", [svd_local_dir]) or find_svd_for_chip("STM32H743", [svd_local_dir])
+                if svd_hit:
+                    self.ed_cfg_default_svd.setText(svd_hit)
+        finally:
+            for ed in cfg_edits:
+                ed.blockSignals(False)
 
         self._populate_keil_installations(report.keil.installations)
         self._populate_hpm_sdks(report.hpm_sdks)
@@ -794,6 +931,7 @@ class MainWindow(QMainWindow):
 
         def _done(res) -> None:
             self.btn_handshake.setEnabled(True)
+            self._last_handshake_result = res
             color = {"CONNECTED": "#1A7F37", "PROBE_ONLY": "#9A6700"}.get(res.status, "#CF222E")
             self.lbl_handshake_result.setStyleSheet(f"color: {color}; font-weight: 600;")
             self.lbl_handshake_result.setText(f"{res.summary}\n{res.detail}")
@@ -811,6 +949,74 @@ class MainWindow(QMainWindow):
             _done,
             _err,
         )
+
+    def _open_acceptance_report_dialog(self) -> None:
+        if self.env_report is None:
+            QMessageBox.information(self, "提示", "请先等待本机环境体检完成，再导出新人验收单。")
+            return
+        ext_summary = compute_extensions_summary(self.ext_items) if self.ext_items else None
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("战队新人开发环境一键验收单")
+        dlg.resize(780, 560)
+        lay = QVBoxLayout(dlg)
+
+        top = QHBoxLayout()
+        ed_member = QLineEdit()
+        ed_member.setPlaceholderText("可选：填写姓名/学号或工位备注，例如 电控组 张三")
+        top.addWidget(QLabel("成员备注："))
+        top.addWidget(ed_member, stretch=1)
+        lay.addLayout(top)
+
+        txt = QPlainTextEdit()
+        txt.setReadOnly(True)
+        txt.setStyleSheet("font-family: 'Consolas', 'Cascadia Mono', monospace; font-size: 9pt;")
+        lay.addWidget(txt, stretch=1)
+
+        def _regen() -> None:
+            md = generate_newcomer_acceptance_report(
+                env_report=self.env_report,
+                ext_summary=ext_summary,
+                handshake_result=self._last_handshake_result,
+                member_tag=ed_member.text().strip(),
+            )
+            txt.setPlainText(md)
+
+        ed_member.textChanged.connect(lambda _s: _regen())
+        _regen()
+
+        btns = QHBoxLayout()
+        btn_copy = QPushButton("复制到剪贴板")
+        btn_copy.setObjectName("PrimaryBtn")
+        btn_save = QPushButton("导出为 Markdown (.md)...")
+        btn_close = QPushButton("关闭")
+
+        def _copy() -> None:
+            QApplication.clipboard().setText(txt.toPlainText())
+            self.append_log("已复制新人环境验收单到剪贴板。")
+            QMessageBox.information(dlg, "已复制", "验收单已复制到剪贴板，可直接粘贴发群核验。")
+
+        def _save() -> None:
+            dest, _ = QFileDialog.getSaveFileName(
+                dlg,
+                "保存新人环境验收单",
+                str(self.app_dir / f"env_acceptance_{datetime.now().strftime('%Y%m%d_%H%M')}.md"),
+                "Markdown (*.md);;Text (*.txt)",
+            )
+            if dest:
+                Path(dest).write_text(txt.toPlainText(), encoding="utf-8")
+                self.append_log(f"已导出新人验收单：{dest}")
+                QMessageBox.information(dlg, "导出成功", f"已保存至：\n{dest}")
+
+        btn_copy.clicked.connect(_copy)
+        btn_save.clicked.connect(_save)
+        btn_close.clicked.connect(dlg.accept)
+        btns.addWidget(btn_copy)
+        btns.addWidget(btn_save)
+        btns.addStretch()
+        btns.addWidget(btn_close)
+        lay.addLayout(btns)
+        dlg.exec()
 
     # ------------------------------------------------------------------
     # 页 2：VS Code 插件管理
@@ -966,15 +1172,12 @@ class MainWindow(QMainWindow):
         if reply != QMessageBox.StandardButton.Yes:
             return
 
-        worker_ref: dict[str, WorkerThread] = {}
-
-        def _task():
-            return uninstall_extensions(code_cmd, targets, log_cb=lambda m: worker_ref["w"].log_signal.emit(m))
-
-        def _done(_res) -> None:
-            self._scan_extensions_action()
-
-        worker_ref["w"] = self._start_worker(f"批量卸载 {len(targets)} 个插件", _task, _done)
+        self._start_worker(
+            f"批量卸载 {len(targets)} 个插件",
+            lambda log_cb, _prog: uninstall_extensions(code_cmd, targets, log_cb=log_cb),
+            lambda _res: self._scan_extensions_action(),
+            pass_emitters=True,
+        )
 
     def _clean_orphan_dirs_action(self) -> None:
         _, ext_dir = self._get_vscode_paths()
@@ -982,21 +1185,23 @@ class MainWindow(QMainWindow):
         if not orphans:
             QMessageBox.information(self, "提示", "当前未发现孤儿插件目录（可先点击刷新扫描）。")
             return
+        preview = "\n".join(Path(p).name for p in orphans[:10])
+        if len(orphans) > 10:
+            preview += f"\n... 及另外 {len(orphans) - 10} 个目录"
         reply = QMessageBox.question(
             self,
             "确认清理孤儿目录",
-            f"发现 {len(orphans)} 个未在 extensions.json 中注册的残留目录，确定删除？\n"
-            + "\n".join(Path(p).name for p in orphans[:10]),
+            f"发现 {len(orphans)} 个未在 extensions.json 中注册的残留目录，确定全部删除？\n{preview}",
         )
         if reply != QMessageBox.StandardButton.Yes:
             return
 
-        worker_ref: dict[str, WorkerThread] = {}
-
-        def _task():
-            return clean_orphan_dirs(ext_dir, orphans, log_cb=lambda m: worker_ref["w"].log_signal.emit(m))
-
-        worker_ref["w"] = self._start_worker("清理孤儿插件目录", _task, lambda _r: self._scan_extensions_action())
+        self._start_worker(
+            "清理孤儿插件目录",
+            lambda log_cb, _prog: clean_orphan_dirs(ext_dir, orphans, log_cb=log_cb),
+            lambda _r: self._scan_extensions_action(),
+            pass_emitters=True,
+        )
 
     def _install_recommended_bundle(self) -> None:
         code_cmd, _ = self._get_vscode_paths()
@@ -1004,15 +1209,11 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "提示", "未检测到 VS Code (code.cmd)。")
             return
         ext_ids = [ext_id for ext_id, _ in RECOMMENDED_BUNDLE]
-        worker_ref: dict[str, WorkerThread] = {}
-
-        def _task():
-            return install_extensions(code_cmd, ext_ids, log_cb=lambda m: worker_ref["w"].log_signal.emit(m))
-
-        worker_ref["w"] = self._start_worker(
+        self._start_worker(
             "安装 CMake + clangd + Cortex-Debug 全家桶",
-            _task,
+            lambda log_cb, _prog: install_extensions(code_cmd, ext_ids, log_cb=log_cb),
             lambda _r: self._scan_extensions_action(),
+            pass_emitters=True,
         )
 
     # ------------------------------------------------------------------
@@ -1035,7 +1236,7 @@ class MainWindow(QMainWindow):
         # 目录与代理设置
         cfg_box = QGroupBox("安装目录与网络代理")
         cfg_grid = QGridLayout(cfg_box)
-        self.ed_install_root = QLineEdit(r"E:\Tools")
+        self.ed_install_root = QLineEdit(self._default_tools_root)
         btn_browse_root = QPushButton("选择目录...")
         btn_browse_root.clicked.connect(self._browse_install_root)
 
@@ -1075,7 +1276,7 @@ class MainWindow(QMainWindow):
             self.tbl_dl.setItem(row, 2, QTableWidgetItem("待体检"))
             self.tbl_dl.setItem(row, 3, QTableWidgetItem(spec.version))
             self.tbl_dl.setItem(row, 4, QTableWidgetItem(spec.description))
-        self.tbl_dl.setFixedHeight(225)
+        self.tbl_dl.setMinimumHeight(235)
         tc_layout.addWidget(self.tbl_dl)
 
         dl_bar = QHBoxLayout()
@@ -1242,7 +1443,7 @@ class MainWindow(QMainWindow):
             self.tbl_dl.setItem(row, 2, it)
 
     def _refresh_local_svd_inventory(self) -> None:
-        root = Path(self.ed_install_root.text().strip() or r"E:\Tools")
+        root = Path(self.ed_install_root.text().strip() or self._default_tools_root)
         svds = list_local_svd_files(root / "svd")
         if svds:
             preview = ", ".join(svds[:6]) + (f" 等共 {len(svds)} 个" if len(svds) > 6 else f"（共 {len(svds)} 个）")
@@ -1270,19 +1471,18 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "提示", "请先勾选要下载的工具链。")
             return
 
-        install_root = self.ed_install_root.text().strip() or r"E:\Tools"
+        install_root = self.ed_install_root.text().strip() or self._default_tools_root
         proxy = self._current_proxy_url()
-        worker_ref: dict[str, WorkerThread] = {}
 
-        def _task() -> dict[str, str]:
+        def _task(log_cb, prog_cb) -> dict[str, str]:
             installed: dict[str, str] = {}
             for spec in selected_specs:
                 bin_dir = download_and_install_tool(
                     spec=spec,
                     install_root=install_root,
                     proxy_url=proxy,
-                    progress_cb=lambda d, t, s: worker_ref["w"].progress_signal.emit(d, t, s),
-                    log_cb=lambda m: worker_ref["w"].log_signal.emit(m),
+                    progress_cb=prog_cb,
+                    log_cb=log_cb,
                 )
                 installed[spec.key] = str(bin_dir)
             return installed
@@ -1299,18 +1499,19 @@ class MainWindow(QMainWindow):
                 + "\n".join(f"{k}: {v}" for k, v in installed.items()),
             )
 
-        worker_ref["w"] = self._start_worker(
+        self._start_worker(
             f"下载工具链 ({len(selected_specs)} 项)",
             _task,
             _done,
             on_progress=self._on_download_progress,
+            pass_emitters=True,
+            disable_widgets=[self.btn_dl_selected, self.btn_dl_svd, self.btn_dl_pack],
         )
 
     def _prepend_user_path_action(self) -> None:
         dirs = list(self.installed_tool_bins.values())
-        # 若本次未新下载，则自动收集安装根目录下已存在的可执行文件 bin 目录或体检命中的完整版 OpenOCD
         if not dirs:
-            root = Path(self.ed_install_root.text().strip() or r"E:\Tools")
+            root = Path(self.ed_install_root.text().strip() or self._default_tools_root)
             if root.is_dir():
                 for spec in TOOLCHAIN_CATALOG:
                     sub = root / spec.target_subdir
@@ -1335,30 +1536,33 @@ class MainWindow(QMainWindow):
         if reply != QMessageBox.StandardButton.Yes:
             return
 
-        try:
-            snap_id, _ = prepend_dirs_to_user_path(dirs, self.backup_mgr)
+        def _done(res: tuple[str, str]) -> None:
+            snap_id, _ = res
             self.append_log(f"User PATH 前置写入完成（备份快照：{snap_id}），新开终端/VS Code 生效。")
             self._refresh_snapshots_table()
             QMessageBox.information(self, "成功", f"已前置写入 User PATH，并保存快照 {snap_id}。")
-        except Exception as exc:
-            self.append_log(f"[ERROR] User PATH 写入失败：{exc}")
-            QMessageBox.warning(self, "写入失败", str(exc))
+
+        self._start_worker(
+            "前置写入当前用户 User PATH",
+            lambda: prepend_dirs_to_user_path(dirs, self.backup_mgr),
+            _done,
+            disable_widgets=[self.btn_prepend_path],
+        )
 
     def _download_svd_action(self) -> None:
         chip = self.cb_svd_chip.currentText().strip()
         if not chip:
             return
-        install_root = self.ed_install_root.text().strip() or r"E:\Tools"
+        install_root = self.ed_install_root.text().strip() or self._default_tools_root
         proxy = self._current_proxy_url()
-        worker_ref: dict[str, WorkerThread] = {}
 
-        def _task() -> Path:
+        def _task(log_cb, prog_cb) -> Path:
             return download_svd_file(
                 chip_model=chip,
                 install_root=install_root,
                 proxy_url=proxy,
-                progress_cb=lambda d, t, s: worker_ref["w"].progress_signal.emit(d, t, s),
-                log_cb=lambda m: worker_ref["w"].log_signal.emit(m),
+                progress_cb=prog_cb,
+                log_cb=log_cb,
             )
 
         def _done(dest: Path) -> None:
@@ -1368,11 +1572,13 @@ class MainWindow(QMainWindow):
             self.ed_proj_svd.setText(str(dest))
             self._refresh_local_svd_inventory()
 
-        worker_ref["w"] = self._start_worker(
+        self._start_worker(
             f"下载 {chip} SVD 寄存器定义",
             _task,
             _done,
             on_progress=self._on_download_progress,
+            pass_emitters=True,
+            disable_widgets=[self.btn_dl_svd, self.btn_dl_selected, self.btn_dl_pack],
         )
 
     def _filter_pack_list(self, category: str) -> None:
@@ -1435,7 +1641,7 @@ class MainWindow(QMainWindow):
         self._start_worker("探测本机所有 Keil 实例", detect_keil_installations, _done)
 
     def _browse_keil_directory_action(self) -> None:
-        chosen = QFileDialog.getExistingDirectory(self, "选择 Keil 安装根目录（含 TOOLS.INI / UV4）", "E:\\")
+        chosen = QFileDialog.getExistingDirectory(self, "选择 Keil 安装根目录（含 TOOLS.INI / UV4）", self._safe_dialog_dir())
         if not chosen:
             return
         found = inspect_keil_directory(chosen, source="Manual")
@@ -1456,7 +1662,7 @@ class MainWindow(QMainWindow):
         family = self.cb_pack_family.currentData()
         if not family:
             return
-        install_root = self.ed_install_root.text().strip() or r"E:\Tools"
+        install_root = self.ed_install_root.text().strip() or self._default_tools_root
         install_to_keil = self.chk_install_to_keil.isChecked()
         keil_inst = self._selected_keil_installation()
         if install_to_keil:
@@ -1478,15 +1684,14 @@ class MainWindow(QMainWindow):
                 return
 
         proxy = self._current_proxy_url()
-        worker_ref: dict[str, WorkerThread] = {}
 
-        def _task():
+        def _task(log_cb, prog_cb):
             return download_and_install_keil_pack(
                 pack_family=family,
                 install_root=install_root,
                 proxy_url=proxy,
-                progress_cb=lambda d, t, s: worker_ref["w"].progress_signal.emit(d, t, s),
-                log_cb=lambda m: worker_ref["w"].log_signal.emit(m),
+                progress_cb=prog_cb,
+                log_cb=log_cb,
                 install_to_keil=install_to_keil,
                 keil_install=keil_inst,
             )
@@ -1498,11 +1703,13 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Keil Pack 完成", f"包路径：{pack_path}\n\n{msg}")
 
         action_label = f"下载并配置 {family} 到 Keil" if install_to_keil else f"仅下载离线包 {family}"
-        worker_ref["w"] = self._start_worker(
+        self._start_worker(
             action_label,
             _task,
             _done,
             on_progress=self._on_download_progress,
+            pass_emitters=True,
+            disable_widgets=[self.btn_dl_pack, self.btn_dl_selected, self.btn_dl_svd],
         )
 
     def _install_local_pack_action(self) -> None:
@@ -1510,28 +1717,25 @@ class MainWindow(QMainWindow):
         if keil_inst is None or not keil_inst.supports_arm_pack:
             QMessageBox.warning(self, "提示", "请先在上方下拉框选择一个支持 ARM Pack 的 Keil MDK-ARM 实例。")
             return
-        packs_dir = Path(self.ed_install_root.text().strip() or r"E:\Tools") / "packs"
-        start_dir = str(packs_dir) if packs_dir.is_dir() else str(self.ed_install_root.text().strip() or "E:\\")
+        packs_dir = Path(self.ed_install_root.text().strip() or self._default_tools_root) / "packs"
+        start_dir = self._safe_dialog_dir(str(packs_dir))
         pack_file, _ = QFileDialog.getOpenFileName(self, "选择本地 .pack 离线包", start_dir, "CMSIS Pack (*.pack)")
         if not pack_file:
             return
 
-        worker_ref: dict[str, WorkerThread] = {}
-
-        def _task():
-            return install_keil_pack_to_keil(
-                pack_path=pack_file,
-                keil_install=keil_inst,
-                log_cb=lambda m: worker_ref["w"].log_signal.emit(m),
-            )
-
         def _done(msg: str) -> None:
             QMessageBox.information(self, "配置到 Keil 完成", f"目标 Keil：{keil_inst.display_label}\n\n{msg}")
 
-        worker_ref["w"] = self._start_worker(
+        self._start_worker(
             f"将 {Path(pack_file).name} 配置到 Keil",
-            _task,
+            lambda log_cb, _prog: install_keil_pack_to_keil(
+                pack_path=pack_file,
+                keil_install=keil_inst,
+                log_cb=log_cb,
+            ),
             _done,
+            pass_emitters=True,
+            disable_widgets=[self.btn_install_local_pack],
         )
 
     # ------------------------------------------------------------------
@@ -1552,18 +1756,35 @@ class MainWindow(QMainWindow):
         layout.addWidget(title)
 
         # 路径配置
-        path_box = QGroupBox("核心工具路径（自动从体检结果填充，可手动覆盖）")
+        path_box = QGroupBox("核心工具路径（自动从体检结果填充，供全局配置与团队 ${config:...} 解耦共享）")
         pform = QFormLayout(path_box)
         self.ed_cfg_clangd = QLineEdit()
         self.ed_cfg_ninja = QLineEdit()
         self.ed_cfg_openocd = QLineEdit()
         self.ed_cfg_arm_bin = QLineEdit()
-        for ed in (self.ed_cfg_clangd, self.ed_cfg_ninja, self.ed_cfg_openocd, self.ed_cfg_arm_bin):
+        self.ed_cfg_segger_embuild = QLineEdit()
+        self.ed_cfg_segger_embuild.setPlaceholderText("可选：用于 HPM SES 工程 ${config:embedded.seggerEmBuildPath}")
+        self.ed_cfg_riscv_gdb = QLineEdit()
+        self.ed_cfg_riscv_gdb.setPlaceholderText("可选：用于 HPM 调试 ${config:embedded.riscvGdbPath}")
+        self.ed_cfg_default_svd = QLineEdit()
+        self.ed_cfg_default_svd.setPlaceholderText("可选：用于团队共享模式 ${config:embedded.defaultSvdPath}")
+        for ed in (
+            self.ed_cfg_clangd,
+            self.ed_cfg_ninja,
+            self.ed_cfg_openocd,
+            self.ed_cfg_arm_bin,
+            self.ed_cfg_segger_embuild,
+            self.ed_cfg_riscv_gdb,
+            self.ed_cfg_default_svd,
+        ):
             ed.textChanged.connect(self._refresh_vscode_config_preview)
         pform.addRow("clangd.path：", self.ed_cfg_clangd)
         pform.addRow("CMAKE_MAKE_PROGRAM (ninja)：", self.ed_cfg_ninja)
         pform.addRow("cortex-debug.openocdPath：", self.ed_cfg_openocd)
         pform.addRow("arm-none-eabi bin 目录：", self.ed_cfg_arm_bin)
+        pform.addRow("embedded.seggerEmBuildPath：", self.ed_cfg_segger_embuild)
+        pform.addRow("embedded.riscvGdbPath：", self.ed_cfg_riscv_gdb)
+        pform.addRow("embedded.defaultSvdPath：", self.ed_cfg_default_svd)
         layout.addWidget(path_box)
 
         # 勾选配置项 + 右侧实时变更预览
@@ -1609,6 +1830,9 @@ class MainWindow(QMainWindow):
         self.chk_opt_smooth = self._opt_checkboxes["apply_smooth_ui"]
         self.chk_opt_bracket = self._opt_checkboxes["apply_bracket_color"]
         self.chk_opt_sticky = self._opt_checkboxes["apply_sticky_scroll"]
+        self.chk_opt_inlay = self._opt_checkboxes["apply_inlay_hints_on_hold"]
+        self.chk_opt_hide_cmake_launch = self._opt_checkboxes["apply_hide_cmake_launch_buttons"]
+        self.chk_opt_embedded_vars = self._opt_checkboxes["apply_embedded_path_vars"]
 
         btn_row = QHBoxLayout()
         btn_apply_settings = QPushButton("应用勾选配置到全局 settings.json（自动备份）")
@@ -1684,18 +1908,33 @@ class MainWindow(QMainWindow):
             apply_smooth_ui=self.chk_opt_smooth.isChecked(),
             apply_bracket_color=self.chk_opt_bracket.isChecked(),
             apply_sticky_scroll=self.chk_opt_sticky.isChecked(),
+            apply_inlay_hints_on_hold=self.chk_opt_inlay.isChecked(),
+            apply_hide_cmake_launch_buttons=self.chk_opt_hide_cmake_launch.isChecked(),
+            apply_embedded_path_vars=self.chk_opt_embedded_vars.isChecked(),
+        )
+
+    def _collect_path_hints(self) -> ToolchainPathHints:
+        sdk = self._selected_hpm_sdk() or (self.hpm_sdks[0] if self.hpm_sdks else None)
+        svd_val = self.ed_cfg_default_svd.text().strip()
+        svd_dir = str(Path(svd_val).parent) if svd_val else str(Path(self.ed_install_root.text().strip() or self._default_tools_root) / "svd")
+        return ToolchainPathHints(
+            clangd_path=self.ed_cfg_clangd.text().strip(),
+            ninja_path=self.ed_cfg_ninja.text().strip(),
+            openocd_path=self.ed_cfg_openocd.text().strip(),
+            arm_gcc_bin_dir=self.ed_cfg_arm_bin.text().strip(),
+            segger_embuild_path=self.ed_cfg_segger_embuild.text().strip(),
+            riscv_gdb_path=self.ed_cfg_riscv_gdb.text().strip(),
+            default_svd_path=svd_val,
+            svd_dir=svd_dir,
+            hpm_openocd_path=sdk.openocd_exe if sdk else "",
+            hpm_openocd_scripts_dir=sdk.openocd_scripts_dir if sdk else "",
         )
 
     def _refresh_vscode_config_preview(self) -> None:
         from core.env_scanner import detect_vscode
 
         vc = self.env_report.vscode if self.env_report else detect_vscode()
-        hints = ToolchainPathHints(
-            clangd_path=self.ed_cfg_clangd.text().strip(),
-            ninja_path=self.ed_cfg_ninja.text().strip(),
-            openocd_path=self.ed_cfg_openocd.text().strip(),
-            arm_gcc_bin_dir=self.ed_cfg_arm_bin.text().strip(),
-        )
+        hints = self._collect_path_hints()
         statuses = inspect_settings_status(vc.settings_json, hints)
         color_map = {"applied": "#1A7F37", "partial": "#9A6700", "unset": "#57606A"}
         for field_name, (st, label) in statuses.items():
@@ -1715,12 +1954,7 @@ class MainWindow(QMainWindow):
 
         vc = self.env_report.vscode if self.env_report else detect_vscode()
         opts = self._collect_settings_options()
-        hints = ToolchainPathHints(
-            clangd_path=self.ed_cfg_clangd.text().strip(),
-            ninja_path=self.ed_cfg_ninja.text().strip(),
-            openocd_path=self.ed_cfg_openocd.text().strip(),
-            arm_gcc_bin_dir=self.ed_cfg_arm_bin.text().strip(),
-        )
+        hints = self._collect_path_hints()
         try:
             snap_id, keys = apply_vscode_settings(vc.settings_json, opts, hints, self.backup_mgr)
             self.append_log(f"已更新 settings.json（快照 {snap_id}，更新 {len(keys)} 项：{', '.join(keys)}）")
@@ -1768,7 +2002,7 @@ class MainWindow(QMainWindow):
 
         preset = TeamPreset(
             preset_name=self.ed_preset_name.text().strip() or "STM32-Team-Standard",
-            tools_root=self.ed_install_root.text().strip() or r"E:\Tools",
+            tools_root=self.ed_install_root.text().strip() or self._default_tools_root,
             proxy_enabled=self.chk_proxy_enable.isChecked(),
             proxy_url=self.ed_proxy_url.text().strip(),
             probe_type="stlink" if self.cb_keil_probe.currentText() == "ST-Link" else "cmsis-dap",
@@ -1791,14 +2025,24 @@ class MainWindow(QMainWindow):
             self.cb_keil_probe.setCurrentText("ST-Link" if preset.probe_type == "stlink" else "DAP-Link")
 
             opts = preset.settings_options
-            self.chk_opt_clangd.setChecked(opts.get("apply_clangd", True))
-            self.chk_opt_cmake.setChecked(opts.get("apply_cmake_ninja", True))
-            self.chk_opt_debug.setChecked(opts.get("apply_cortex_debug", True))
-            self.chk_opt_icon.setChecked(opts.get("apply_material_icon_fix", True))
-            self.chk_opt_enc.setChecked(opts.get("apply_disable_auto_guess_encoding", True))
-            self.chk_opt_smooth.setChecked(opts.get("apply_smooth_ui", True))
-            self.chk_opt_bracket.setChecked(opts.get("apply_bracket_color", True))
-            self.chk_opt_sticky.setChecked(opts.get("apply_sticky_scroll", True))
+            for chk in self._opt_checkboxes.values():
+                chk.blockSignals(True)
+            try:
+                self.chk_opt_clangd.setChecked(opts.get("apply_clangd", True))
+                self.chk_opt_cmake.setChecked(opts.get("apply_cmake_ninja", True))
+                self.chk_opt_debug.setChecked(opts.get("apply_cortex_debug", True))
+                self.chk_opt_icon.setChecked(opts.get("apply_material_icon_fix", True))
+                self.chk_opt_enc.setChecked(opts.get("apply_disable_auto_guess_encoding", True))
+                self.chk_opt_smooth.setChecked(opts.get("apply_smooth_ui", True))
+                self.chk_opt_bracket.setChecked(opts.get("apply_bracket_color", True))
+                self.chk_opt_sticky.setChecked(opts.get("apply_sticky_scroll", True))
+                self.chk_opt_inlay.setChecked(opts.get("apply_inlay_hints_on_hold", True))
+                self.chk_opt_hide_cmake_launch.setChecked(opts.get("apply_hide_cmake_launch_buttons", True))
+                self.chk_opt_embedded_vars.setChecked(opts.get("apply_embedded_path_vars", True))
+            finally:
+                for chk in self._opt_checkboxes.values():
+                    chk.blockSignals(False)
+            self._refresh_vscode_config_preview()
 
             self.append_log(f"已导入战队预设：{preset.preset_name}（{src}）")
             QMessageBox.information(
@@ -1822,21 +2066,31 @@ class MainWindow(QMainWindow):
         title.setStyleSheet("font-size: 13pt; font-weight: 600;")
         layout.addWidget(title)
 
+        def _as_scroll(inner: QWidget) -> QScrollArea:
+            sa = QScrollArea()
+            sa.setWidgetResizable(True)
+            sa.setFrameShape(QFrame.Shape.NoFrame)
+            sa.setWidget(inner)
+            return sa
+
         tabs = QTabWidget()
-        tabs.addTab(self._build_subtab_cmake_config(), "CubeMX CMake 配置")
-        tabs.addTab(self._build_subtab_h7_audit(), "Flash/RAM 占用与 H7 审计")
-        tabs.addTab(self._build_subtab_firmware_flash(), "固件烧录与芯片急救")
-        tabs.addTab(self._build_subtab_hpm_vscode(), "HPM6750 先楫 (替代 SES)")
-        tabs.addTab(self._build_subtab_keil_migrate(), "旧 Keil (.uvprojx) 迁移")
+        tabs.addTab(_as_scroll(self._build_subtab_cmake_config()), "CubeMX CMake 配置")
+        tabs.addTab(_as_scroll(self._build_subtab_h7_audit()), "Flash/RAM 占用与 H7 审计")
+        tabs.addTab(_as_scroll(self._build_subtab_firmware_flash()), "固件烧录与芯片急救")
+        tabs.addTab(_as_scroll(self._build_subtab_hpm_vscode()), "HPM6750 先楫 (替代 SES)")
+        tabs.addTab(_as_scroll(self._build_subtab_keil_migrate()), "旧 Keil (.uvprojx) 迁移")
         layout.addWidget(tabs)
         return page
 
     def _build_subtab_cmake_config(self) -> QWidget:
         w = QWidget()
         layout = QVBoxLayout(w)
-        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(10)
 
         grid = QGridLayout()
+        grid.setVerticalSpacing(8)
+        grid.setHorizontalSpacing(8)
         self.ed_proj_dir = QLineEdit()
         self.ed_proj_dir.setPlaceholderText("选择 CubeMX 生成的 CMake 工程根目录（含 CMakeLists.txt）")
         btn_pick_proj = QPushButton("浏览工程...")
@@ -1850,19 +2104,27 @@ class MainWindow(QMainWindow):
         self.ed_proj_svd = QLineEdit()
         self.ed_proj_svd.setPlaceholderText("可选，留空自动在工具库/Packs中匹配 .svd")
 
+        self.ed_proj_monorepo = QLineEdit()
+        self.ed_proj_monorepo.setPlaceholderText("可选：填上级多板总仓根目录则合并追加到总仓 .vscode/（留空=独立工程）")
+        btn_pick_mono = QPushButton("选总仓...")
+        btn_pick_mono.clicked.connect(self._browse_cmake_monorepo)
+
         grid.addWidget(QLabel("CMake 工程目录："), 0, 0)
         grid.addWidget(self.ed_proj_dir, 0, 1)
         grid.addWidget(btn_pick_proj, 0, 2)
-        grid.addWidget(QLabel("工程目标名："), 1, 0)
-        grid.addWidget(self.ed_proj_name, 1, 1, 1, 2)
-        grid.addWidget(QLabel("芯片型号："), 2, 0)
-        grid.addWidget(self.ed_proj_chip, 2, 1, 1, 2)
-        grid.addWidget(QLabel("自建源码目录："), 3, 0)
-        grid.addWidget(self.ed_proj_user_dirs, 3, 1, 1, 2)
-        grid.addWidget(QLabel("默认下载器："), 4, 0)
-        grid.addWidget(self.cb_proj_probe, 4, 1, 1, 2)
-        grid.addWidget(QLabel("SVD 路径："), 5, 0)
-        grid.addWidget(self.ed_proj_svd, 5, 1, 1, 2)
+        grid.addWidget(QLabel("总仓根目录(可选)："), 1, 0)
+        grid.addWidget(self.ed_proj_monorepo, 1, 1)
+        grid.addWidget(btn_pick_mono, 1, 2)
+        grid.addWidget(QLabel("工程目标名："), 2, 0)
+        grid.addWidget(self.ed_proj_name, 2, 1, 1, 2)
+        grid.addWidget(QLabel("芯片型号："), 3, 0)
+        grid.addWidget(self.ed_proj_chip, 3, 1, 1, 2)
+        grid.addWidget(QLabel("自建源码目录："), 4, 0)
+        grid.addWidget(self.ed_proj_user_dirs, 4, 1, 1, 2)
+        grid.addWidget(QLabel("默认下载器："), 5, 0)
+        grid.addWidget(self.cb_proj_probe, 5, 1, 1, 2)
+        grid.addWidget(QLabel("SVD 路径："), 6, 0)
+        grid.addWidget(self.ed_proj_svd, 6, 1, 1, 2)
         grid.setColumnStretch(1, 1)
         layout.addLayout(grid)
 
@@ -1873,7 +2135,10 @@ class MainWindow(QMainWindow):
             "生成 .clangd（效果：剔除 GCC 专用编译参数并屏蔽 Drivers/.* 官方库孤立头文件假红线）"
         )
         self.chk_gen_vscode = QCheckBox(
-            "生成 .vscode/tasks.json 与 launch.json（效果：解锁 F8 一键烧录 + F5 调试 + liveWatch 不停机实时看变量 + SVD 寄存器视图）"
+            "生成/合并 .vscode/settings.json + tasks.json + launch.json（效果：隐藏底栏误触运行按钮 + 清爽无回显编译摘要 + F5 liveWatch/SVD）"
+        )
+        self.chk_gen_portable = QCheckBox(
+            "团队可共享模式（零盘符硬编码：使用 ${config:...} 读取本机 OpenOCD/SVD，适合提交 Git 全队共用）"
         )
         self.chk_gen_rtos = QCheckBox(
             "开启 FreeRTOS 线程视图 (\"rtos\": \"FreeRTOS\")（效果：F5 调试实时看所有任务状态与栈剩余水位，防栈溢出）"
@@ -1881,7 +2146,7 @@ class MainWindow(QMainWindow):
         self.chk_gen_rtt = QCheckBox(
             "开启 SEGGER RTT 高速日志 (rttConfig)（效果：通过 SWD 调试线输出毫秒级无阻塞日志，不占串口）"
         )
-        for c in (self.chk_gen_cmake_inject, self.chk_gen_clangd, self.chk_gen_vscode):
+        for c in (self.chk_gen_cmake_inject, self.chk_gen_clangd, self.chk_gen_vscode, self.chk_gen_portable):
             c.setChecked(True)
             layout.addWidget(c)
         for c in (self.chk_gen_rtos, self.chk_gen_rtt):
@@ -1892,9 +2157,12 @@ class MainWindow(QMainWindow):
         btn_run_proj = QPushButton("一键执行 CubeMX CMake 工程配置")
         btn_run_proj.setObjectName("PrimaryBtn")
         btn_run_proj.clicked.connect(self._apply_cmake_project_config)
+        btn_verify_proj = QPushButton("一键试编 + clangd 零红线验收")
+        btn_verify_proj.clicked.connect(self._verify_cmake_project_action)
         btn_refresh_health = QPushButton("重新体检当前工程")
         btn_refresh_health.clicked.connect(self._refresh_project_health_table)
         btn_row.addWidget(btn_run_proj)
+        btn_row.addWidget(btn_verify_proj)
         btn_row.addWidget(btn_refresh_health)
         btn_row.addStretch()
         layout.addLayout(btn_row)
@@ -1910,8 +2178,46 @@ class MainWindow(QMainWindow):
         phdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         phdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         phdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self.tbl_proj_health.setMinimumHeight(215)
         h_lay.addWidget(self.tbl_proj_health)
-        layout.addWidget(health_box, stretch=1)
+        layout.addWidget(health_box)
+
+        # P1-6：共享库目录（如 robofusionlib）上下文一键切换
+        slib_box = QGroupBox("Monorepo 平级共享库（如 robofusionlib）.clangd 上下文一键切换")
+        slib_grid = QGridLayout(slib_box)
+        self.ed_shared_lib_dir = QLineEdit()
+        self.ed_shared_lib_dir.setPlaceholderText("选择共享库目录（如 E:/.../robofusionlib）")
+        btn_pick_slib = QPushButton("选共享库...")
+        btn_pick_slib.clicked.connect(self._browse_shared_lib_dir)
+
+        self.ed_shared_db_dir = QLineEdit()
+        self.ed_shared_db_dir.setPlaceholderText("选择目标板子 compile_commands.json 所在目录（如 .../rm2025_c_board/build/Debug 或 .../rm2025_hpm）")
+        btn_pick_sdb = QPushButton("选编译库目录...")
+        btn_pick_sdb.clicked.connect(self._browse_shared_db_dir)
+
+        self.cb_shared_arch = QComboBox()
+        self.cb_shared_arch.addItems(["ARM (STM32)", "RISC-V (HPM)"])
+        btn_apply_shared = QPushButton("切换共享库上下文")
+        btn_apply_shared.setObjectName("PrimaryBtn")
+        btn_apply_shared.clicked.connect(self._apply_shared_lib_clangd_action)
+        self.lbl_shared_lib_status = QLabel("当前指向：未选择共享库")
+        self.lbl_shared_lib_status.setStyleSheet("color: #57606A;")
+
+        slib_grid.addWidget(QLabel("共享库目录："), 0, 0)
+        slib_grid.addWidget(self.ed_shared_lib_dir, 0, 1)
+        slib_grid.addWidget(btn_pick_slib, 0, 2)
+        slib_grid.addWidget(QLabel("参考编译库："), 1, 0)
+        slib_grid.addWidget(self.ed_shared_db_dir, 1, 1)
+        slib_grid.addWidget(btn_pick_sdb, 1, 2)
+        slib_row = QHBoxLayout()
+        slib_row.addWidget(QLabel("目标架构："))
+        slib_row.addWidget(self.cb_shared_arch)
+        slib_row.addWidget(btn_apply_shared)
+        slib_row.addWidget(self.lbl_shared_lib_status, stretch=1)
+        slib_grid.addLayout(slib_row, 2, 0, 1, 3)
+        slib_grid.setColumnStretch(1, 1)
+        layout.addWidget(slib_box)
+        layout.addStretch()
         return w
 
     def _refresh_project_health_table(self) -> None:
@@ -1930,7 +2236,7 @@ class MainWindow(QMainWindow):
             self.tbl_proj_health.setItem(row, 3, QTableWidgetItem(item.impact))
 
     def _browse_cmake_project(self) -> None:
-        chosen = QFileDialog.getExistingDirectory(self, "选择 CubeMX CMake 工程目录", r"E:\Gemini_Project")
+        chosen = QFileDialog.getExistingDirectory(self, "选择 CubeMX CMake 工程目录", self._safe_dialog_dir(self.ed_proj_dir.text().strip()))
         if not chosen:
             return
         self.ed_proj_dir.setText(chosen)
@@ -1938,7 +2244,7 @@ class MainWindow(QMainWindow):
         self.ed_proj_name.setText(name)
         self.ed_proj_chip.setText(chip)
 
-        search_roots = [Path(self.ed_install_root.text().strip() or r"E:\Tools") / "svd"]
+        search_roots = [Path(self.ed_install_root.text().strip() or self._default_tools_root) / "svd"]
         if self.env_report and self.env_report.keil.packs_dir:
             search_roots.append(Path(self.env_report.keil.packs_dir))
         svd = find_svd_for_chip(chip, search_roots)
@@ -1948,6 +2254,83 @@ class MainWindow(QMainWindow):
         self.chk_gen_rtos.setChecked(has_rtos)
         self.chk_gen_rtt.setChecked(has_rtt)
         self._refresh_project_health_table()
+
+    def _browse_cmake_monorepo(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(self, "选择多板 Monorepo 总仓根目录", self._safe_dialog_dir(self.ed_proj_dir.text().strip()))
+        if chosen:
+            self.ed_proj_monorepo.setText(chosen)
+
+    def _browse_shared_lib_dir(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(self, "选择共享库目录（如 robofusionlib）", self._safe_dialog_dir(self.ed_shared_lib_dir.text().strip()))
+        if not chosen:
+            return
+        self.ed_shared_lib_dir.setText(chosen)
+        cur = read_shared_lib_clangd_target(chosen)
+        self.lbl_shared_lib_status.setText(f"当前指向：{cur or '尚未生成 .clangd'}")
+
+    def _browse_shared_db_dir(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(self, "选择 compile_commands.json 所在目录", self._safe_dialog_dir(self.ed_shared_lib_dir.text().strip()))
+        if chosen:
+            self.ed_shared_db_dir.setText(chosen)
+
+    def _apply_shared_lib_clangd_action(self) -> None:
+        lib_dir = self.ed_shared_lib_dir.text().strip()
+        db_dir = self.ed_shared_db_dir.text().strip()
+        if not lib_dir or not db_dir:
+            QMessageBox.information(self, "提示", "请先选择共享库目录和目标板子编译数据库目录。")
+            return
+        arch = "riscv" if self.cb_shared_arch.currentIndex() == 1 else "arm"
+        try:
+            res = configure_shared_lib_clangd(lib_dir, db_dir, arch=arch, backup_mgr=self.backup_mgr)
+            self.lbl_shared_lib_status.setText(f"当前指向：{res['compilation_database']} ({arch.upper()})")
+            self.append_log(f"共享库上下文已切换：{res['clangd_path']} -> {res['compilation_database']}")
+            self._refresh_snapshots_table()
+            QMessageBox.information(
+                self,
+                "切换完成",
+                f"已更新共享库 .clangd：\n{res['clangd_path']}\n\n指向：{res['compilation_database']}\n"
+                "提示：在 VS Code 中执行一次「clangd: Restart language server」即可按新板子上下文跳转。",
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "切换失败", str(exc))
+
+    def _verify_cmake_project_action(self) -> None:
+        proj_dir = self.ed_proj_dir.text().strip()
+        if not proj_dir or not Path(proj_dir).is_dir():
+            QMessageBox.warning(self, "提示", "请先选择有效的 CubeMX CMake 工程目录。")
+            return
+        clangd_exe = self.ed_cfg_clangd.text().strip()
+
+        def _done(res: ProjectVerifyResult) -> None:
+            status_tag = "全部通过" if res.ok else "存在未通过项"
+            files_txt = ", ".join(res.clangd_checked_files) or "无"
+            msg = (
+                f"验收结果：{status_tag}\n\n"
+                f"1. 编译：{res.build_summary}\n"
+                f"2. clangd 抽检（{files_txt}）："
+                f"{'0 errors（零红线）' if res.clangd_ok else f'{res.clangd_error_count} 个错误'}\n\n"
+                f"clangd 详情：\n{res.clangd_output}"
+            )
+            self.append_log(f"一键验收 [{status_tag}]：{res.build_summary} | clangd={res.clangd_error_count} errors")
+            if res.build_output and not res.build_ok:
+                self.append_log(res.build_output[-1500:])
+            QMessageBox.information(self, "试编与 clangd 验收结果", msg)
+
+        extra_dirs: list[str] = []
+        if self.ed_cfg_arm_bin.text().strip():
+            extra_dirs.append(self.ed_cfg_arm_bin.text().strip())
+        if self.ed_cfg_ninja.text().strip():
+            extra_dirs.append(str(Path(self.ed_cfg_ninja.text().strip()).parent))
+        if self.env_report:
+            for t in self.env_report.tools:
+                if t.active_path and t.name in ("cmake", "ninja", "arm-none-eabi-gcc"):
+                    extra_dirs.append(str(Path(t.active_path).parent))
+
+        self._start_worker(
+            "一键试编 + clangd 零红线验收",
+            lambda: verify_project_build_and_clangd(proj_dir, clangd_path=clangd_exe, extra_path_dirs=extra_dirs),
+            _done,
+        )
 
     def _apply_cmake_project_config(self) -> None:
         proj_dir = self.ed_proj_dir.text().strip()
@@ -1961,6 +2344,8 @@ class MainWindow(QMainWindow):
         probe = "stlink" if self.cb_proj_probe.currentText() == "ST-Link" else "cmsis-dap"
         ocd = self.ed_cfg_openocd.text().strip() or self.ed_handshake_ocd.text().strip()
         svd = self.ed_proj_svd.text().strip()
+        mono_root = self.ed_proj_monorepo.text().strip() or None
+        portable = self.chk_gen_portable.isChecked()
 
         summary_lines: list[str] = []
         try:
@@ -1982,6 +2367,15 @@ class MainWindow(QMainWindow):
                 summary_lines.append(f"已生成 .clangd：{p}")
 
             if self.chk_gen_vscode.isChecked():
+                s_path = generate_stm32_workspace_settings(
+                    project_dir=proj_dir,
+                    ninja_path=self.ed_cfg_ninja.text().strip(),
+                    openocd_path=ocd,
+                    arm_gcc_bin_dir=self.ed_cfg_arm_bin.text().strip(),
+                    workspace_root=mono_root,
+                    portable_mode=portable,
+                    backup_mgr=self.backup_mgr,
+                )
                 t_path, l_path = generate_vscode_tasks_and_launch(
                     project_dir=proj_dir,
                     project_name=name,
@@ -1991,18 +2385,30 @@ class MainWindow(QMainWindow):
                     svd_path=svd,
                     enable_rtos=self.chk_gen_rtos.isChecked(),
                     enable_rtt=self.chk_gen_rtt.isChecked(),
+                    workspace_root=mono_root,
+                    portable_mode=portable,
                     backup_mgr=self.backup_mgr,
                 )
                 extra_flags = []
+                if mono_root:
+                    extra_flags.append("Monorepo追加合并")
+                if portable:
+                    extra_flags.append("零硬编码团队模式")
                 if self.chk_gen_rtos.isChecked():
                     extra_flags.append("FreeRTOS视图")
                 if self.chk_gen_rtt.isChecked():
                     extra_flags.append("SEGGER RTT")
-                flag_txt = f"（含 {' + '.join(extra_flags)}）" if extra_flags else ""
-                summary_lines.append(f"已生成调试与烧录配置：{t_path.name}, {l_path.name}{flag_txt}")
+                flag_txt = f"（{' + '.join(extra_flags)}）" if extra_flags else ""
+                summary_lines.append(
+                    f"已写入配置：{s_path.parent} -> {s_path.name}, {t_path.name}, {l_path.name}{flag_txt}"
+                )
 
             for line in summary_lines:
                 self.append_log(line)
+            if portable:
+                summary_lines.append(
+                    "\n[提示] 已启用团队零硬编码模式：请确认本机已在第 4 页「体感配置与预设」写入 cortex-debug.openocdPath / embedded.* 全局路径变量。"
+                )
             self._refresh_snapshots_table()
             self._refresh_project_health_table()
             QMessageBox.information(self, "配置完成", "\n".join(summary_lines))
@@ -2060,6 +2466,13 @@ class MainWindow(QMainWindow):
         elf_row.addWidget(self.ed_h7_elf, stretch=1)
         elf_row.addWidget(btn_pick_elf)
         elf_row.addWidget(btn_audit_elf)
+        self.cb_elf_filter = QComboBox()
+        self.cb_elf_filter.addItems(["全部符号", "仅 RAM (BSS/DATA)", "仅 FLASH (代码/只读)"])
+        self.cb_elf_filter.currentIndexChanged.connect(self._render_filtered_elf_top)
+        btn_export_elf = QPushButton("导出内存报告 (.md)")
+        btn_export_elf.clicked.connect(self._export_elf_memory_report)
+        elf_row.addWidget(self.cb_elf_filter)
+        elf_row.addWidget(btn_export_elf)
         elf_layout.addLayout(elf_row)
 
         self.lbl_elf_summary = QLabel("等待选择 .elf 并解析（自动识别同目录 .ld 容量上限并生成占用率进度条）。")
@@ -2077,6 +2490,7 @@ class MainWindow(QMainWindow):
         elf_tables_row = QHBoxLayout()
 
         self.tbl_elf_top = QTableWidget(0, 4)
+        self.tbl_elf_top.setMinimumHeight(260)
         self.tbl_elf_top.setHorizontalHeaderLabels(["Top 25 符号", "类型", "归属区 / 地址", "大小"])
         self.tbl_elf_top.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.tbl_elf_top.verticalHeader().setVisible(False)
@@ -2088,6 +2502,7 @@ class MainWindow(QMainWindow):
         elf_tables_row.addWidget(self.tbl_elf_top, stretch=1)
 
         self.tbl_elf_risks = QTableWidget(0, 5)
+        self.tbl_elf_risks.setMinimumHeight(260)
         self.tbl_elf_risks.setHorizontalHeaderLabels(["H7风险", "符号名", "地址", "大小(B)", "区域与说明"])
         self.tbl_elf_risks.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.tbl_elf_risks.verticalHeader().setVisible(False)
@@ -2104,7 +2519,7 @@ class MainWindow(QMainWindow):
         return w
 
     def _browse_h7_ld(self) -> None:
-        chosen, _ = QFileDialog.getOpenFileName(self, "选择 STM32H7 链接脚本", r"E:\Gemini_Project", "Linker Script (*.ld)")
+        chosen, _ = QFileDialog.getOpenFileName(self, "选择 STM32H7 链接脚本", self._safe_dialog_dir(self.ed_h7_ld.text().strip()), "Linker Script (*.ld)")
         if chosen:
             self.ed_h7_ld.setText(chosen)
             self._check_h7_ld_action()
@@ -2130,7 +2545,7 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, "修补结果", msg)
 
     def _browse_h7_elf(self) -> None:
-        chosen, _ = QFileDialog.getOpenFileName(self, "选择 ELF 文件", r"E:\Gemini_Project", "ELF (*.elf)")
+        chosen, _ = QFileDialog.getOpenFileName(self, "选择 ELF 文件", self._safe_dialog_dir(self.ed_h7_elf.text().strip()), "ELF (*.elf)")
         if chosen:
             self.ed_h7_elf.setText(chosen)
 
@@ -2183,6 +2598,69 @@ class MainWindow(QMainWindow):
             self.mem_bars_layout.addWidget(lbl, row, col)
             self.mem_bars_layout.addWidget(bar, row, col + 1)
 
+    def _render_filtered_elf_top(self) -> None:
+        rep = self._last_elf_report
+        if rep is None:
+            return
+        mode = self.cb_elf_filter.currentIndex()
+        syms = rep.top_symbols
+        if mode == 1:
+            # 严格排除 RODATA / FLASH，避免只读常量因含子串 "DATA" 被误判为 RAM 占用
+            syms = [
+                s
+                for s in syms
+                if "RODATA" not in s.kind.upper()
+                and "FLASH" not in s.region.upper()
+                and (
+                    any(k in s.kind.upper() for k in ("BSS", "(DATA)", "COMMON"))
+                    or "RAM" in s.region.upper()
+                )
+            ]
+        elif mode == 2:
+            syms = [
+                s
+                for s in syms
+                if any(k in s.kind.upper() for k in ("RODATA", "TEXT", "代码", "常量", "只读"))
+                or "FLASH" in s.region.upper()
+            ]
+        self.tbl_elf_top.setRowCount(len(syms))
+        for idx, sym in enumerate(syms):
+            self.tbl_elf_top.setItem(idx, 0, QTableWidgetItem(sym.name))
+            self.tbl_elf_top.setItem(idx, 1, QTableWidgetItem(sym.kind))
+            self.tbl_elf_top.setItem(idx, 2, QTableWidgetItem(f"{sym.region} @ 0x{sym.address:08X}"))
+            sz_txt = f"{sym.size / 1024.0:.2f} KB" if sym.size >= 1024 else f"{sym.size} B"
+            self.tbl_elf_top.setItem(idx, 3, QTableWidgetItem(sz_txt))
+
+    def _export_elf_memory_report(self) -> None:
+        rep = self._last_elf_report
+        if rep is None:
+            QMessageBox.information(self, "提示", "请先分析一个 .elf 文件。")
+            return
+        dest, _ = QFileDialog.getSaveFileName(
+            self,
+            "导出 ELF 内存占用报告",
+            str(self.app_dir / f"elf_memory_{Path(rep.elf_path).stem}.md"),
+            "Markdown (*.md)",
+        )
+        if not dest:
+            return
+        lines = [
+            f"# ELF 内存占用报告 — `{Path(rep.elf_path).name}`",
+            "",
+            f"- 架构：`{rep.arch}`",
+            f"- 汇总：{rep.summary}",
+            "",
+            "## Top 符号占用排行",
+            "| 排名 | 符号名 | 类型 | 区域 / 地址 | 大小 |",
+            "|---|---|---|---|---|",
+        ]
+        for idx, sym in enumerate(rep.top_symbols, start=1):
+            sz_txt = f"{sym.size / 1024.0:.2f} KB" if sym.size >= 1024 else f"{sym.size} B"
+            lines.append(f"| {idx} | `{sym.name}` | {sym.kind} | {sym.region} `0x{sym.address:08X}` | {sz_txt} |")
+        Path(dest).write_text("\n".join(lines) + "\n", encoding="utf-8")
+        self.append_log(f"已导出 ELF 内存报告：{dest}")
+        QMessageBox.information(self, "导出成功", f"已保存至：\n{dest}")
+
     def _audit_elf_action(self) -> None:
         elf = self.ed_h7_elf.text().strip()
         if not elf:
@@ -2191,21 +2669,20 @@ class MainWindow(QMainWindow):
         if not nm_path or not Path(nm_path).is_file():
             QMessageBox.warning(self, "提示", "未找到对应架构的 nm 工具（arm-none-eabi-nm 或 riscv32-unknown-elf-nm）。")
             return
-        try:
-            ld_hint = self.ed_h7_ld.text().strip()
+        ld_hint = self.ed_h7_ld.text().strip()
+
+        def _task():
             mem_rep = analyze_elf_memory_usage(elf, nm_path=nm_path, size_path=size_path, ld_path=ld_hint)
+            dma_res = analyze_elf_dma_risks(elf, nm_path) if mem_rep.arch == "ARM" else None
+            return mem_rep, dma_res
+
+        def _done(payload) -> None:
+            mem_rep, res = payload
+            self._last_elf_report = mem_rep
             self._render_memory_region_bars(mem_rep)
+            self._render_filtered_elf_top()
 
-            self.tbl_elf_top.setRowCount(len(mem_rep.top_symbols))
-            for idx, sym in enumerate(mem_rep.top_symbols):
-                self.tbl_elf_top.setItem(idx, 0, QTableWidgetItem(sym.name))
-                self.tbl_elf_top.setItem(idx, 1, QTableWidgetItem(sym.kind))
-                self.tbl_elf_top.setItem(idx, 2, QTableWidgetItem(f"{sym.region} @ 0x{sym.address:08X}"))
-                sz_txt = f"{sym.size / 1024.0:.2f} KB" if sym.size >= 1024 else f"{sym.size} B"
-                self.tbl_elf_top.setItem(idx, 3, QTableWidgetItem(sz_txt))
-
-            if mem_rep.arch == "ARM":
-                res = analyze_elf_dma_risks(elf, nm_path)
+            if res is not None:
                 self.lbl_elf_summary.setText(f"{mem_rep.summary}\n{res.summary}\n{res.advice}")
                 all_rows = res.dtcm_risks + res.ram_d2_buffers
                 self.tbl_elf_risks.setRowCount(len(all_rows))
@@ -2221,8 +2698,8 @@ class MainWindow(QMainWindow):
                 self.lbl_elf_summary.setText(f"{mem_rep.summary}\n（当前为 RISC-V ELF，H7 DTCMRAM 审计仅针对 STM32H7）")
                 self.tbl_elf_risks.setRowCount(0)
             self.append_log(f"ELF 内存与符号审计完成：{mem_rep.summary}")
-        except Exception as exc:
-            QMessageBox.warning(self, "解析失败", str(exc))
+
+        self._start_worker("解析 ELF 内存占用与符号表", _task, _done)
 
     # ------------------------------------------------------------------
     # 子页 5.3：独立固件一键烧录与芯片急救（P0-4）
@@ -2254,8 +2731,8 @@ class MainWindow(QMainWindow):
         self.cb_fw_target = QComboBox()
         self.cb_fw_target.setEditable(True)
 
-        self.ed_fw_file = QLineEdit()
-        self.ed_fw_file.setPlaceholderText("选择待烧录固件：.elf / .hex / .bin")
+        self.ed_fw_file = DropLineEdit()
+        self.ed_fw_file.setPlaceholderText("拖拽或选择待烧录固件：.elf / .hex / .bin")
         btn_pick_fw = QPushButton("选择固件...")
         btn_pick_fw.clicked.connect(self._browse_firmware_file)
 
@@ -2299,6 +2776,7 @@ class MainWindow(QMainWindow):
         layout.addLayout(btn_row)
 
         self.txt_fw_output = QPlainTextEdit()
+        self.txt_fw_output.setMinimumHeight(190)
         self.txt_fw_output.setReadOnly(True)
         self.txt_fw_output.setPlaceholderText("烧录与芯片急救输出日志将在此显示...")
         self.txt_fw_output.setStyleSheet(
@@ -2345,7 +2823,7 @@ class MainWindow(QMainWindow):
         chosen, _ = QFileDialog.getOpenFileName(
             self,
             "选择固件文件",
-            r"E:\Gemini_Project",
+            self._safe_dialog_dir(self.ed_fw_file.text().strip()),
             "Firmware (*.elf *.hex *.bin);;All (*.*)",
         )
         if chosen:
@@ -2400,6 +2878,7 @@ class MainWindow(QMainWindow):
                 scripts_dir=scripts_dir,
             ),
             _done,
+            disable_widgets=[self.btn_fw_flash, self.btn_fw_under_reset, self.btn_fw_chip_info, self.btn_fw_erase],
         )
 
     # ------------------------------------------------------------------
@@ -2421,6 +2900,7 @@ class MainWindow(QMainWindow):
 
         box = QGroupBox("先楫 sdk_env 与 HPM 工程配置")
         grid = QGridLayout(box)
+        grid.setVerticalSpacing(8)
 
         sdk_row = QHBoxLayout()
         self.cb_hpm_sdk = QComboBox()
@@ -2483,6 +2963,7 @@ class MainWindow(QMainWindow):
         # 下半区：老 SES .emProject 方案 1（compile_commands.json + 极简 .clangd，彻底消除红波浪线）
         ses_box = QGroupBox("老 SES (.emProject) 零红线接管（方案 1：生成本机 compile_commands.json + 极简 .clangd）")
         sgrid = QGridLayout(ses_box)
+        sgrid.setVerticalSpacing(8)
         ses_desc = QLabel(
             "适用场景：已有 SEGGER Embedded Studio 工程（如 rm2025_hpm/core0.emProject），自动提取全部源码/宏/头文件与本机 SES 标准库，"
             "生成 compile_commands.json（自动加入 .gitignore 不污染 Git）和 11 行通用 .clangd，消除编辑器假红线。"
@@ -2505,18 +2986,43 @@ class MainWindow(QMainWindow):
         self.cb_ses_cfg = QComboBox()
         self.cb_ses_cfg.addItems(["Debug", "Release"])
 
-        btn_gen_ses_cc = QPushButton("一键生成 compile_commands.json + 极简 .clangd（自动更新 .gitignore）")
+        self.ed_ses_monorepo = QLineEdit()
+        self.ed_ses_monorepo.setPlaceholderText("可选：填上级多板总仓根目录则合并追加到总仓 .vscode/（留空=写到当前工程目录）")
+        btn_pick_ses_mono = QPushButton("选总仓...")
+        btn_pick_ses_mono.clicked.connect(self._browse_ses_monorepo)
+
+        self.chk_ses_gen_tasks = QCheckBox(
+            "同步生成/合并 .vscode/tasks.json（隐藏长命令回显 + 单行绿字成功摘要 + 烧录）与 launch.json（CDT GDB 调试）"
+        )
+        self.chk_ses_gen_tasks.setChecked(True)
+        self.chk_ses_portable = QCheckBox(
+            "团队可共享模式（零盘符硬编码：使用 ${config:embedded.seggerEmBuildPath} / ${config:embedded.riscvGdbPath}）"
+        )
+        self.chk_ses_portable.setChecked(True)
+
+        ses_btn_row = QHBoxLayout()
+        btn_gen_ses_cc = QPushButton("一键执行老 SES 方案 1（compile_commands + 极简 .clangd + 可选 tasks/launch）")
         btn_gen_ses_cc.setObjectName("PrimaryBtn")
         btn_gen_ses_cc.clicked.connect(self._apply_ses_plan1_action)
+        btn_verify_ses = QPushButton("一键试编 + clangd 零红线验收")
+        btn_verify_ses.clicked.connect(self._verify_ses_project_action)
+        ses_btn_row.addWidget(btn_gen_ses_cc)
+        ses_btn_row.addWidget(btn_verify_ses)
+        ses_btn_row.addStretch()
 
         sgrid.addWidget(ses_desc, 0, 0, 1, 3)
         sgrid.addWidget(QLabel(".emProject 文件："), 1, 0)
         sgrid.addWidget(self.ed_ses_emproj, 1, 1)
         sgrid.addWidget(btn_pick_emp, 1, 2)
-        sgrid.addWidget(QLabel("本机 SES 目录："), 2, 0)
-        sgrid.addWidget(self.cb_ses_inst, 2, 1)
-        sgrid.addWidget(self.cb_ses_cfg, 2, 2)
-        sgrid.addWidget(btn_gen_ses_cc, 3, 0, 1, 3, alignment=Qt.AlignmentFlag.AlignLeft)
+        sgrid.addWidget(QLabel("总仓根目录(可选)："), 2, 0)
+        sgrid.addWidget(self.ed_ses_monorepo, 2, 1)
+        sgrid.addWidget(btn_pick_ses_mono, 2, 2)
+        sgrid.addWidget(QLabel("本机 SES 目录："), 3, 0)
+        sgrid.addWidget(self.cb_ses_inst, 3, 1)
+        sgrid.addWidget(self.cb_ses_cfg, 3, 2)
+        sgrid.addWidget(self.chk_ses_gen_tasks, 4, 0, 1, 3)
+        sgrid.addWidget(self.chk_ses_portable, 5, 0, 1, 3)
+        sgrid.addLayout(ses_btn_row, 6, 0, 1, 3)
         sgrid.setColumnStretch(1, 1)
         layout.addWidget(ses_box)
 
@@ -2550,13 +3056,13 @@ class MainWindow(QMainWindow):
         )
 
     def _rescan_hpm_sdks_action(self) -> None:
-        root = Path(self.ed_install_root.text().strip() or r"E:\Tools")
+        root = Path(self.ed_install_root.text().strip() or self._default_tools_root)
         sdks = detect_hpm_sdks(extra_roots=[root / "hpm_sdk_env"])
         self._populate_hpm_sdks(sdks)
         self.append_log(f"先楫 sdk_env 探测完成：共发现 {len(sdks)} 套。")
 
     def _browse_hpm_sdk_action(self) -> None:
-        chosen = QFileDialog.getExistingDirectory(self, "选择先楫 sdk_env 根目录（含 hpm_sdk）", r"E:\Tools")
+        chosen = QFileDialog.getExistingDirectory(self, "选择先楫 sdk_env 根目录（含 hpm_sdk）", self._safe_dialog_dir())
         if not chosen:
             return
         inst = inspect_hpm_sdk_dir(chosen, source="Manual")
@@ -2567,7 +3073,9 @@ class MainWindow(QMainWindow):
         self._populate_hpm_sdks(merged)
 
     def _browse_hpm_project_dir(self) -> None:
-        chosen = QFileDialog.getExistingDirectory(self, "选择 HPM 工程目录", r"E:\Tools\hpm_sdk_env\hpm_sdk\samples")
+        sdk = self._selected_hpm_sdk()
+        hint = str(Path(sdk.hpm_sdk_base) / "samples") if sdk else ""
+        chosen = QFileDialog.getExistingDirectory(self, "选择 HPM 工程目录", self._safe_dialog_dir(hint))
         if chosen:
             self.ed_hpm_proj_dir.setText(chosen)
 
@@ -2575,22 +3083,71 @@ class MainWindow(QMainWindow):
         chosen, _ = QFileDialog.getOpenFileName(
             self,
             "选择 SEGGER Embedded Studio 工程文件",
-            r"E:\W.PIE-project",
+            self._safe_dialog_dir(self.ed_ses_emproj.text().strip()),
             "SES Project (*.emProject)",
         )
         if chosen:
             self.ed_ses_emproj.setText(chosen)
+
+    def _browse_ses_monorepo(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(self, "选择多板 Monorepo 总仓根目录", self._safe_dialog_dir(self.ed_ses_emproj.text().strip()))
+        if chosen:
+            self.ed_ses_monorepo.setText(chosen)
+
+    def _resolve_ses_root_input(self) -> str:
+        """正确解析可编辑 cb_ses_inst：手填文本优先，不让旧 item 的 userData 覆盖用户输入。"""
+        txt = self.cb_ses_inst.currentText().strip()
+        idx = self.cb_ses_inst.currentIndex()
+        if idx >= 0 and txt == self.cb_ses_inst.itemText(idx):
+            data = self.cb_ses_inst.itemData(idx)
+            if data and Path(str(data)).is_dir():
+                return str(data)
+        return txt if Path(txt).is_dir() else ""
+
+    def _verify_ses_project_action(self) -> None:
+        emp = self.ed_ses_emproj.text().strip()
+        if not emp or not Path(emp).is_file():
+            QMessageBox.warning(self, "提示", "请先选择有效的 .emProject 文件。")
+            return
+        ses_root = self._resolve_ses_root_input()
+        embuild = str(Path(ses_root) / "bin" / "emBuild.exe") if ses_root and (Path(ses_root) / "bin" / "emBuild.exe").is_file() else self.ed_cfg_segger_embuild.text().strip()
+        clangd_exe = self.ed_cfg_clangd.text().strip()
+        cfg_name = self.cb_ses_cfg.currentText().strip() or "Debug"
+
+        def _done(res: ProjectVerifyResult) -> None:
+            status_tag = "全部通过" if res.ok else "存在未通过项"
+            files_txt = ", ".join(res.clangd_checked_files) or "无"
+            msg = (
+                f"验收结果：{status_tag}\n\n"
+                f"1. SES 编译：{res.build_summary}\n"
+                f"2. clangd 抽检（{files_txt}）："
+                f"{'0 errors（零红线）' if res.clangd_ok else f'{res.clangd_error_count} 个错误'}\n\n"
+                f"clangd 详情：\n{res.clangd_output}"
+            )
+            self.append_log(f"HPM SES 验收 [{status_tag}]：{res.build_summary} | clangd={res.clangd_error_count} errors")
+            QMessageBox.information(self, "SES 试编与 clangd 验收结果", msg)
+
+        self._start_worker(
+            "SES 试编 + clangd 零红线验收",
+            lambda: verify_project_build_and_clangd(
+                project_dir=Path(emp).parent,
+                clangd_path=clangd_exe,
+                emproject_path=emp,
+                ses_embuild_path=embuild,
+                cmake_preset=cfg_name,
+            ),
+            _done,
+        )
 
     def _apply_ses_plan1_action(self) -> None:
         emp = self.ed_ses_emproj.text().strip()
         if not emp or not Path(emp).is_file():
             QMessageBox.warning(self, "提示", "请先选择有效的 .emProject 文件。")
             return
-        ses_data = self.cb_ses_inst.currentData()
-        ses_root = str(ses_data) if ses_data else self.cb_ses_inst.currentText().strip()
-        if not Path(ses_root).is_dir():
-            ses_root = ""
+        ses_root = self._resolve_ses_root_input()
         cfg_name = self.cb_ses_cfg.currentText().strip() or "Debug"
+        mono_root = self.ed_ses_monorepo.text().strip() or None
+        portable = self.chk_ses_portable.isChecked()
         try:
             res = generate_ses_clangd_and_compile_commands(
                 emproject_path=emp,
@@ -2599,13 +3156,30 @@ class MainWindow(QMainWindow):
                 ensure_gitignore=True,
                 backup_mgr=self.backup_mgr,
             )
+            extra_msg = ""
+            if self.chk_ses_gen_tasks.isChecked():
+                chip_key = self.cb_hpm_chip.currentData() or "HPM6750 (双核 / EVK2)"
+                probe_label = self.cb_hpm_probe.currentText()
+                tl = generate_ses_vscode_tasks_and_launch(
+                    emproject_path=emp,
+                    ses_root_dir=ses_root,
+                    sdk=self._selected_hpm_sdk(),
+                    chip_key=chip_key,
+                    probe_label=probe_label,
+                    config_name=cfg_name,
+                    workspace_dir=mono_root,
+                    portable_mode=portable,
+                    backup_mgr=self.backup_mgr,
+                )
+                extra_msg = f"\n- tasks.json（清爽无回显）：{tl['tasks']}\n- launch.json：{tl['launch']}"
             self._refresh_snapshots_table()
             msg = (
                 f"方案 1 生成完成：\n"
                 f"- compile_commands.json：{res['compile_commands']}（{res['source_count']} 个源文件 / {res['include_count']} 个头目录 / {res['define_count']} 个宏）\n"
                 f"- 极简 .clangd：{res['clangd']}\n"
                 f"- SES 标准库头文件：{res['ses_include'] or '未检测到'}\n"
-                f"- .gitignore：{'已自动追加 compile_commands.json' if res['gitignore_updated'] else '已包含 ignore 规则'}\n\n"
+                f"- .gitignore：{'已自动追加 compile_commands.json' if res['gitignore_updated'] else '已包含 ignore 规则'}"
+                f"{extra_msg}\n\n"
                 "提示：回到 VS Code 按 Ctrl+Shift+P 运行「clangd: Restart language server」即可消除假红线。"
             )
             self.append_log(f"SES 方案 1 完成：{res['compile_commands']} ({res['source_count']} 源码)")
@@ -2665,6 +3239,7 @@ class MainWindow(QMainWindow):
         layout.addLayout(top_row)
 
         self.txt_uv_summary = QPlainTextEdit()
+        self.txt_uv_summary.setMinimumHeight(200)
         self.txt_uv_summary.setReadOnly(True)
         self.txt_uv_summary.setPlaceholderText("点击“解析 Keil 工程”查看芯片型号、宏定义、业务源码清单及跳过提示...")
         layout.addWidget(self.txt_uv_summary, stretch=1)
@@ -2700,26 +3275,35 @@ class MainWindow(QMainWindow):
         btn_pick_cmake.clicked.connect(self._browse_target_cmake)
         mb_pick_row.addWidget(self.ed_target_cmake, stretch=1)
         mb_pick_row.addWidget(btn_pick_cmake)
+        mb_btn_row = QHBoxLayout()
         btn_mode_b = QPushButton("执行模式 B：合并写入目标 CMakeLists.txt")
         btn_mode_b.setObjectName("PrimaryBtn")
         btn_mode_b.clicked.connect(self._run_keil_mode_b)
+        btn_compat_scan = QPushButton("Keil → GCC 兼容体检")
+        btn_compat_scan.clicked.connect(self._scan_keil_gcc_compat_action)
+        btn_build_dsp = QPushButton("一键编库并链接 CMSIS-DSP (.a)")
+        btn_build_dsp.clicked.connect(self._build_cmsis_dsp_lib_action)
+        mb_btn_row.addWidget(btn_mode_b)
+        mb_btn_row.addWidget(btn_compat_scan)
+        mb_btn_row.addWidget(btn_build_dsp)
+        mb_btn_row.addStretch()
 
         mb_layout.addWidget(mb_notice)
         mb_layout.addLayout(mb_pick_row)
-        mb_layout.addWidget(btn_mode_b, alignment=Qt.AlignmentFlag.AlignLeft)
+        mb_layout.addLayout(mb_btn_row)
         mode_row.addWidget(mode_b, stretch=1)
 
         layout.addLayout(mode_row)
         return w
 
     def _browse_uvprojx(self) -> None:
-        chosen, _ = QFileDialog.getOpenFileName(self, "选择 Keil .uvprojx", r"E:\Gemini_Project", "Keil Project (*.uvprojx)")
+        chosen, _ = QFileDialog.getOpenFileName(self, "选择 Keil .uvprojx", self._safe_dialog_dir(self.ed_uvprojx.text().strip()), "Keil Project (*.uvprojx)")
         if chosen:
             self.ed_uvprojx.setText(chosen)
             self._parse_uvprojx_action()
 
     def _browse_target_cmake(self) -> None:
-        chosen, _ = QFileDialog.getOpenFileName(self, "选择目标 CMakeLists.txt", r"E:\Gemini_Project", "CMakeLists.txt (CMakeLists.txt)")
+        chosen, _ = QFileDialog.getOpenFileName(self, "选择目标 CMakeLists.txt", self._safe_dialog_dir(self.ed_target_cmake.text().strip()), "CMakeLists.txt (CMakeLists.txt)")
         if chosen:
             self.ed_target_cmake.setText(chosen)
 
@@ -2792,6 +3376,75 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "模式 B 完成", msg)
         except Exception as exc:
             QMessageBox.warning(self, "迁移失败", str(exc))
+
+    def _scan_keil_gcc_compat_action(self) -> None:
+        cmake_path = self.ed_target_cmake.text().strip()
+        proj_dir = str(Path(cmake_path).parent) if cmake_path and Path(cmake_path).is_file() else (
+            self.parsed_uvprojx.project_root if self.parsed_uvprojx else ""
+        )
+        if not proj_dir or not Path(proj_dir).is_dir():
+            QMessageBox.warning(self, "提示", "请先解析 .uvprojx 或选择目标 CMakeLists.txt。")
+            return
+        try:
+            rep: KeilGccCompatReport = scan_keil_gcc_compatibility(proj_dir, uvprojx_info=self.parsed_uvprojx)
+            lines = [
+                f"=== Keil → GCC 14 兼容性体检 ({proj_dir}) ===",
+                rep.summary,
+                f"状态：手写 stdint={'是' if rep.has_manual_stdint else '否'} | "
+                f"Keil __packed={'是' if rep.has_packed_usage else '否'} | "
+                f"需要 CMSIS-DSP={'是' if rep.needs_cmsis_dsp else '否'} | "
+                f"已链接 GCC DSP库={'是' if rep.has_gcc_dsp_lib else '否'}",
+                "",
+            ]
+            for it in rep.issues:
+                loc = f"{it.file_rel}:{it.line_no}" if it.line_no else it.file_rel
+                lines.append(f"[{it.severity.upper()}] {loc} — {it.detail}")
+                lines.append(f"    建议：{it.suggestion}")
+            self.txt_uv_summary.setPlainText("\n".join(lines))
+            self.append_log(f"Keil→GCC 兼容体检完成：{rep.summary}")
+        except Exception as exc:
+            QMessageBox.warning(self, "体检失败", str(exc))
+
+    def _build_cmsis_dsp_lib_action(self) -> None:
+        cmake_path = self.ed_target_cmake.text().strip()
+        if not cmake_path or not Path(cmake_path).is_file():
+            QMessageBox.warning(self, "提示", "请先选择目标 CubeMX 的 CMakeLists.txt。")
+            return
+        gcc_bin = self.ed_cfg_arm_bin.text().strip()
+        if not gcc_bin or not (Path(gcc_bin) / "arm-none-eabi-gcc.exe").is_file():
+            QMessageBox.warning(self, "提示", "未定位到 arm-none-eabi-gcc bin 目录，请先完成第 1 页体检。")
+            return
+        proj_dir = str(Path(cmake_path).parent)
+        if self.parsed_uvprojx:
+            mcpu = self.parsed_uvprojx.mcpu
+        else:
+            _, chip_hint = detect_project_name_and_chip(proj_dir)
+            mcpu = guess_mcpu(chip_hint)
+        packs_dir = self.env_report.keil.packs_dir if self.env_report else ""
+
+        def _done(res: dict) -> None:
+            self._refresh_snapshots_table()
+            msg = (
+                f"已基于本机 CMSIS-DSP {res['dsp_version']} 编译静态库：\n"
+                f"- 输出：{res['lib_path']}（{res['size_bytes'] / 1024.0:.1f} KB）\n"
+                f"- 已编译源码：{len(res['compiled_sources'])} 个\n"
+                f"- CMakeLists.txt 链接：{'已自动追加 target_link_libraries' if res['cmake_linked'] else '已存在，跳过重复添加'}"
+            )
+            self.append_log(f"CMSIS-DSP GCC 静态库生成完成：{res['lib_rel']} ({len(res['compiled_sources'])} 个源文件)")
+            QMessageBox.information(self, "CMSIS-DSP 编译完成", msg)
+
+        self._start_worker(
+            f"编译本地 CMSIS-DSP 静态库 ({mcpu})",
+            lambda: build_cmsis_dsp_gcc_static_lib(
+                project_dir=proj_dir,
+                arm_gcc_bin_dir=gcc_bin,
+                mcpu=mcpu,
+                packs_dir=packs_dir,
+                link_to_cmake=True,
+                backup_mgr=self.backup_mgr,
+            ),
+            _done,
+        )
 
     # ------------------------------------------------------------------
     # 页 6：备份回滚与快照管理

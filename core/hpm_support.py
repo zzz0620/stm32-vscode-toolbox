@@ -262,8 +262,7 @@ def generate_hpm_vscode_project_config(
             (launch_path, "hpm_launch"),
             (clangd_path, "hpm_clangd"),
         ):
-            if p.exists():
-                backup_mgr.backup_file(p, tag=tag, description=f"覆盖 HPM 工程 {p.name} 前备份")
+            backup_mgr.backup_file(p, tag=tag, description=f"更新 HPM 工程 {p.name} 前备份")
 
     hpm_sdk_posix = sdk.hpm_sdk_base.replace("\\", "/")
     tc_posix = sdk.toolchain_dir.replace("\\", "/")
@@ -294,7 +293,6 @@ def generate_hpm_vscode_project_config(
                 "--completion-style=detailed",
                 "--header-insertion=never",
                 f"--query-driver={tc_posix}/bin/riscv32-unknown-elf-gcc*",
-                "--compile-commands-dir=${workspaceFolder}/build",
             ],
         }
     )
@@ -483,13 +481,33 @@ def detect_ses_installations() -> list[SesInstallation]:
     return found
 
 
-def parse_emproject(emproject_path: Path | str, config_name: str = "Debug") -> EmProjectInfo:
+def parse_emproject(
+    emproject_path: Path | str,
+    config_name: str = "Debug",
+    ses_root_dir: str = "",
+) -> EmProjectInfo:
     """解析 SEGGER Embedded Studio .emProject XML，提取源码、头文件路径、宏定义与工具链特征。"""
     emp = Path(emproject_path).resolve()
     if not emp.is_file():
         raise FileNotFoundError(f"未找到 .emProject 文件：{emp}")
 
     proj_dir = emp.parent
+    studio_dir = str(Path(ses_root_dir).resolve()).replace("\\", "/") if ses_root_dir and Path(ses_root_dir).is_dir() else ""
+
+    def _expand_ses_macros(raw_path: str) -> str:
+        s = raw_path.strip().replace("\\", "/")
+        s = s.replace("$(ProjectDir)", str(proj_dir).replace("\\", "/"))
+        if studio_dir:
+            s = s.replace("$(StudioDir)", studio_dir)
+        return s
+
+    def _is_excluded(elem: ET.Element) -> bool:
+        for cfg in elem.findall("configuration"):
+            cname = cfg.get("Name") or ""
+            if cname in ("Common", config_name) and (cfg.get("build_exclude_from_build") or "").strip().lower() == "yes":
+                return True
+        return False
+
     tree = ET.parse(emp)
     root = tree.getroot()  # <solution>
 
@@ -522,10 +540,11 @@ def parse_emproject(emproject_path: Path | str, config_name: str = "Debug") -> E
 
         raw_incs = cfg_elem.get("c_user_include_directories") or ""
         for part in raw_incs.split(";"):
-            part = part.strip().replace("\\", "/")
+            part = _expand_ses_macros(part)
             if not part or "$(" in part:
                 continue
-            resolved = (proj_dir / part).resolve()
+            p_obj = Path(part)
+            resolved = p_obj.resolve() if p_obj.is_absolute() else (proj_dir / p_obj).resolve()
             norm = os.path.normcase(str(resolved))
             if norm not in seen_inc:
                 seen_inc.add(norm)
@@ -541,23 +560,35 @@ def parse_emproject(emproject_path: Path | str, config_name: str = "Debug") -> E
             if cfg.get("Name") in ("Common", config_name):
                 _collect_cfg(cfg)
 
-    # 递归收集全部 C/C++ 源文件
+    # 递归收集未被 build_exclude_from_build 排除的全部 C/C++ 源文件
     source_files: list[str] = []
     seen_src: set[str] = set()
     search_root = proj_elem if proj_elem is not None else root
-    for f_elem in search_root.findall(".//file"):
-        fname = (f_elem.get("file_name") or "").strip().replace("\\", "/")
-        if not fname or "$(" in fname:
-            continue
-        if not fname.lower().endswith((".c", ".cpp", ".cc", ".cxx")):
-            continue
-        resolved = (proj_dir / fname).resolve()
-        if not resolved.is_file():
-            continue
-        norm = os.path.normcase(str(resolved))
-        if norm not in seen_src:
-            seen_src.add(norm)
-            source_files.append(str(resolved).replace("\\", "/"))
+
+    def _walk_nodes(node: ET.Element) -> None:
+        for child in node:
+            tag = child.tag.lower()
+            if tag == "folder":
+                if not _is_excluded(child):
+                    _walk_nodes(child)
+            elif tag == "file":
+                if _is_excluded(child):
+                    continue
+                fname = _expand_ses_macros(child.get("file_name") or "")
+                if not fname or "$(" in fname:
+                    continue
+                if not fname.lower().endswith((".c", ".cpp", ".cc", ".cxx")):
+                    continue
+                p_obj = Path(fname)
+                resolved = p_obj.resolve() if p_obj.is_absolute() else (proj_dir / p_obj).resolve()
+                if not resolved.is_file():
+                    continue
+                norm = os.path.normcase(str(resolved))
+                if norm not in seen_src:
+                    seen_src.add(norm)
+                    source_files.append(str(resolved).replace("\\", "/"))
+
+    _walk_nodes(search_root)
 
     return EmProjectInfo(
         emproject_path=str(emp),
@@ -581,7 +612,7 @@ def generate_ses_clangd_and_compile_commands(
     backup_mgr: Optional[BackupManager] = None,
 ) -> dict[str, object]:
     """方案 1：解析 SES .emProject 生成本机 compile_commands.json + 极简 15 行 .clangd（消除红波浪线）。"""
-    info = parse_emproject(emproject_path, config_name=config_name)
+    info = parse_emproject(emproject_path, config_name=config_name, ses_root_dir=ses_root_dir)
     proj_dir = Path(info.project_dir)
 
     ses_include = ""
@@ -592,11 +623,9 @@ def generate_ses_clangd_and_compile_commands(
         if detected and detected[0].include_dir:
             ses_include = detected[0].include_dir.replace("\\", "/")
 
-    # 构造与真实 emBuild cc1 一致且 clangd 原生兼容的编译参数
-    base_args: list[str] = [
-        "riscv32-unknown-elf-gcc",
+    # 构造与真实 emBuild cc1 一致且 clangd 原生兼容的公共编译参数（按 .c / .cpp 分别选编译器与语言标准）
+    common_flags: list[str] = [
         "-c",
-        "-std=gnu99",
         "--target=riscv32-unknown-elf",
         "-march=rv32imafdc",
         "-mabi=ilp32d",
@@ -609,20 +638,23 @@ def generate_ses_clangd_and_compile_commands(
         "-D__NO_AEABI_ERR__",
     ]
     if ses_include:
-        base_args.extend(["-nostdinc", f"-isystem{ses_include}"])
+        common_flags.extend(["-nostdinc", f"-isystem{ses_include}"])
     for d in info.defines:
-        base_args.append(f"-D{d}")
+        common_flags.append(f"-D{d}")
     for inc in info.include_dirs:
-        base_args.append(f"-I{inc}")
+        common_flags.append(f"-I{inc}")
 
     dir_posix = str(proj_dir.resolve()).replace("\\", "/")
     entries = []
     for src in info.source_files:
+        is_cpp = src.lower().endswith((".cpp", ".cc", ".cxx"))
+        compiler = "riscv32-unknown-elf-g++" if is_cpp else "riscv32-unknown-elf-gcc"
+        std_flag = "-std=gnu++17" if is_cpp else "-std=gnu99"
         entries.append(
             {
                 "directory": dir_posix,
                 "file": src,
-                "arguments": [*base_args, src],
+                "arguments": [compiler, std_flag, *common_flags, src],
             }
         )
 
@@ -630,10 +662,8 @@ def generate_ses_clangd_and_compile_commands(
     clangd_path = proj_dir / ".clangd"
 
     if backup_mgr is not None:
-        if clangd_path.exists():
-            backup_mgr.backup_file(clangd_path, tag="ses_clangd", description="更新极简 .clangd 前备份")
-        if cc_path.exists():
-            backup_mgr.backup_file(cc_path, tag="ses_compile_commands", description="更新 compile_commands.json 前备份")
+        backup_mgr.backup_file(clangd_path, tag="ses_clangd", description="更新极简 .clangd 前备份")
+        backup_mgr.backup_file(cc_path, tag="ses_compile_commands", description="更新 compile_commands.json 前备份")
 
     write_json_atomic(cc_path, entries, indent=2)
 
@@ -660,6 +690,8 @@ def generate_ses_clangd_and_compile_commands(
         existing_gi = gi_path.read_text(encoding="utf-8", errors="ignore") if gi_path.is_file() else ""
         lines = [ln.strip() for ln in existing_gi.splitlines()]
         if "compile_commands.json" not in lines:
+            if backup_mgr is not None:
+                backup_mgr.backup_file(gi_path, tag="ses_gitignore", description="追加 compile_commands.json 到 .gitignore 前备份")
             prefix = "" if (not existing_gi or existing_gi.endswith("\n")) else "\n"
             gi_path.write_text(existing_gi + prefix + "compile_commands.json\n", encoding="utf-8")
             gitignore_updated = True
@@ -674,3 +706,167 @@ def generate_ses_clangd_and_compile_commands(
         "gitignore_updated": gitignore_updated,
         "info": info,
     }
+
+
+def generate_ses_vscode_tasks_and_launch(
+    emproject_path: Path | str,
+    ses_root_dir: str = "",
+    sdk: Optional[HpmSdkInstallation] = None,
+    chip_key: str = "HPM6750 (双核 / EVK2)",
+    probe_label: str = "CMSIS-DAP / DAPLink",
+    config_name: str = "Debug",
+    workspace_dir: Optional[Path | str] = None,
+    portable_mode: bool = False,
+    merge_existing: bool = False,
+    backup_mgr: Optional[BackupManager] = None,
+) -> dict[str, str]:
+    """为老 SES (.emProject) 工程生成或合并清爽版 .vscode/tasks.json 与 launch.json（支持 Monorepo 与团队零硬编码）。"""
+    from core.project_migrator import merge_vscode_launch_file, merge_vscode_tasks_file
+
+    info = parse_emproject(emproject_path, config_name=config_name)
+    proj_dir = Path(info.project_dir).resolve()
+    ws_dir = Path(workspace_dir).resolve() if workspace_dir else proj_dir
+    is_monorepo = ws_dir != proj_dir
+    should_merge = merge_existing or is_monorepo
+
+    try:
+        rel_proj = proj_dir.relative_to(ws_dir).as_posix()
+        cwd_var = "${workspaceFolder}" if rel_proj == "." else f"${{workspaceFolder}}/{rel_proj}"
+        elf_ws_path = f"{cwd_var}/{info.output_elf_rel}"
+    except ValueError:
+        cwd_var = str(proj_dir).replace("\\", "/")
+        elf_ws_path = f"{cwd_var}/{info.output_elf_rel}"
+
+    # 定位 emBuild.exe（团队共享模式输出 ${config:embedded.seggerEmBuildPath}）
+    if portable_mode:
+        embuild_exe = "${config:embedded.seggerEmBuildPath}"
+    else:
+        embuild_exe = ""
+        if ses_root_dir and (Path(ses_root_dir) / "bin" / "emBuild.exe").is_file():
+            embuild_exe = str((Path(ses_root_dir) / "bin" / "emBuild.exe").resolve()).replace("\\", "/")
+        else:
+            detected = detect_ses_installations()
+            if detected:
+                embuild_exe = detected[0].embuild_exe.replace("\\", "/")
+        if not embuild_exe:
+            embuild_exe = "emBuild.exe"
+
+    # 定位先楫 OpenOCD 与 RISC-V GDB（优先工程内置 sdk_support 相对路径，确保零硬编码）
+    local_ocd = proj_dir / "sdk_support" / "tools" / "openocd" / "openocd.exe"
+    local_ocd_scripts = proj_dir / "sdk_support" / "boards" / "openocd"
+    chip_meta = HPM_CHIP_CATALOG.get(chip_key) or next(iter(HPM_CHIP_CATALOG.values()))
+    probe_cfg = HPM_PROBES.get(probe_label, "probes/cmsis_dap.cfg")
+    soc_cfg = chip_meta["soc_cfg"]
+    board_cfg = chip_meta["board_cfg"]
+
+    ocd_args: list[str] = []
+    if local_ocd.is_file() and local_ocd_scripts.is_dir():
+        ocd_exe = f"{cwd_var}/sdk_support/tools/openocd/openocd.exe"
+        ocd_args = [
+            "-f",
+            f"{cwd_var}/sdk_support/boards/openocd/{probe_cfg}",
+            "-f",
+            f"{cwd_var}/sdk_support/boards/openocd/{soc_cfg}",
+            "-f",
+            f"{cwd_var}/sdk_support/boards/openocd/{board_cfg}",
+        ]
+    elif portable_mode:
+        # 团队零硬编码模式绝不将本机 E:/Tools/hpm_sdk_env 绝对路径落盘
+        ocd_exe = "${config:embedded.hpmOpenocdPath}"
+        ocd_args = [
+            "-s",
+            "${config:embedded.hpmOpenocdScriptsDir}",
+            "-f",
+            probe_cfg,
+            "-f",
+            soc_cfg,
+            "-f",
+            board_cfg,
+        ]
+    elif sdk and sdk.openocd_exe:
+        ocd_exe = sdk.openocd_exe.replace("\\", "/")
+        if sdk.openocd_scripts_dir:
+            ocd_args.extend(["-s", sdk.openocd_scripts_dir.replace("\\", "/")])
+        ocd_args.extend(["-f", probe_cfg, "-f", soc_cfg, "-f", board_cfg])
+    else:
+        ocd_exe = "openocd"
+        ocd_args = ["-f", probe_cfg, "-f", soc_cfg, "-f", board_cfg]
+
+    if portable_mode:
+        gdb_exe = "${config:embedded.riscvGdbPath}"
+    else:
+        gdb_exe = sdk.gdb_exe.replace("\\", "/") if sdk and sdk.gdb_exe else "riscv32-unknown-elf-gdb"
+
+    emp_name = Path(info.emproject_path).name
+    build_label = f"HPM: Build {info.project_name} ({config_name})"
+    rebuild_label = f"HPM: Rebuild {info.project_name} ({config_name})"
+
+    def _make_embuild_cmd(extra_flags: str, title: str) -> str:
+        flag_part = f"{extra_flags} " if extra_flags else ""
+        return (
+            f"& '{embuild_exe}' {flag_part}-config {config_name} '{emp_name}'; "
+            f"if ($LASTEXITCODE -eq 0) {{ "
+            f"$f = Get-Item '{info.output_elf_rel}'; "
+            f"Write-Host \"[OK] {title}成功 - {info.project_name}.elf $([math]::Round($f.Length/1MB,2)) MB - 更新时间 $($f.LastWriteTime)\" -ForegroundColor Green "
+            f"}} else {{ "
+            f"Write-Host \"[FAIL] {title}失败 (退出码 $LASTEXITCODE)\" -ForegroundColor Red; exit $LASTEXITCODE }}"
+        )
+
+    vscode_dir = ws_dir / ".vscode"
+    tasks_path = vscode_dir / "tasks.json"
+    launch_path = vscode_dir / "launch.json"
+
+    new_tasks = [
+        {
+            "label": build_label,
+            "type": "shell",
+            "command": _make_embuild_cmd("", f"{info.project_name} {config_name} 编译"),
+            "options": {"cwd": cwd_var},
+            "group": "build" if is_monorepo else {"kind": "build", "isDefault": True},
+            "presentation": {"echo": False, "clear": True},
+            "problemMatcher": ["$gcc"],
+        },
+        {
+            "label": rebuild_label,
+            "type": "shell",
+            "command": _make_embuild_cmd("-rebuild", f"{info.project_name} {config_name} 全量重编"),
+            "options": {"cwd": cwd_var},
+            "presentation": {"echo": False, "clear": True},
+            "problemMatcher": ["$gcc"],
+        },
+        {
+            "label": f"HPM: Flash {info.project_name} (OpenOCD)",
+            "type": "shell",
+            "dependsOn": build_label,
+            "command": ocd_exe,
+            "args": [*ocd_args, "-c", f'program "{info.output_elf_rel}" verify reset exit'],
+            "options": {"cwd": cwd_var},
+            "presentation": {"echo": False, "clear": False},
+            "problemMatcher": [],
+        },
+    ]
+
+    new_configs = [
+        {
+            "name": f"Debug {info.project_name} (CDT GDB + OpenOCD)",
+            "type": "gdbtarget",
+            "request": "launch",
+            "program": elf_ws_path,
+            "gdb": gdb_exe,
+            "initCommands": [
+                "set mem inaccessible-by-default off",
+                "monitor reset halt",
+            ],
+            "target": {
+                "type": "remote",
+                "parameters": ["localhost:3333"],
+                "server": ocd_exe,
+                "serverParameters": ocd_args,
+            },
+            "preLaunchTask": build_label,
+        }
+    ]
+
+    merge_vscode_tasks_file(tasks_path, new_tasks, merge_existing=should_merge, backup_mgr=backup_mgr, backup_tag="ses_tasks")
+    merge_vscode_launch_file(launch_path, new_configs, merge_existing=should_merge, backup_mgr=backup_mgr, backup_tag="ses_launch")
+    return {"tasks": str(tasks_path), "launch": str(launch_path)}

@@ -532,11 +532,27 @@ def download_and_install_tool(
     # 若压缩包内仅包含单一顶层文件夹（如 sdk_env_v1.13.0），自动展平至 target_dir
     children = list(tmp_extract.iterdir())
     src_root = children[0] if (len(children) == 1 and children[0].is_dir()) else tmp_extract
-    if target_dir.exists():
-        shutil.rmtree(target_dir)
-    shutil.move(str(src_root), str(target_dir))
-    if tmp_extract.exists():
-        shutil.rmtree(tmp_extract, ignore_errors=True)
+    old_backup = root / f"_old_{spec.key}_{os.getpid()}"
+    moved_old = False
+    try:
+        if target_dir.exists():
+            if old_backup.exists():
+                shutil.rmtree(old_backup, ignore_errors=True)
+            shutil.move(str(target_dir), str(old_backup))
+            moved_old = True
+        shutil.move(str(src_root), str(target_dir))
+    except Exception:
+        if moved_old and old_backup.exists() and not target_dir.exists():
+            try:
+                shutil.move(str(old_backup), str(target_dir))
+            except OSError:
+                pass
+        raise
+    finally:
+        if moved_old and old_backup.exists():
+            shutil.rmtree(old_backup, ignore_errors=True)
+        if tmp_extract.exists():
+            shutil.rmtree(tmp_extract, ignore_errors=True)
 
     exe_path = _locate_executable(target_dir, spec.expected_exe)
     if exe_path is None:
@@ -595,8 +611,11 @@ def set_user_path_via_dotnet(new_user_path: str) -> None:
     )
     if proc.returncode != 0:
         raise RuntimeError(f"更新 User PATH 失败：{proc.stderr.strip() or proc.stdout.strip()}")
-    # 同步刷新当前进程 PATH 以便本会话立即感知
-    os.environ["PATH"] = new_user_path + ";" + os.environ.get("PATH", "")
+    # 去重同步刷新当前进程 PATH，防止同会话重复写入导致进程 PATH 膨胀
+    os.environ["PATH"] = build_prepended_user_path(
+        os.environ.get("PATH", ""),
+        [p for p in new_user_path.split(";") if p.strip()],
+    )
 
 
 def prepend_dirs_to_user_path(
@@ -611,12 +630,17 @@ def prepend_dirs_to_user_path(
         raise ValueError("未提供需要前置写入的目录")
 
     old_path = current_path_reader()
+    new_path = build_prepended_user_path(old_path, valid_dirs)
+    if len(new_path) > 1950:
+        raise ValueError(
+            f"写入后 User PATH 长度将达到 {len(new_path)} 字符（接近 Windows 2048 字符上限，存在截断风险）。"
+            "请先清理旧的无效 User PATH 条目，或改为在 VS Code 全局设置中配置工具绝对路径。"
+        )
     snap = backup_mgr.backup_user_path(
         old_path,
         tag="user_path_prepend",
         description=f"前置写入 User PATH: {', '.join(valid_dirs)}",
     )
-    new_path = build_prepended_user_path(old_path, valid_dirs)
     user_path_writer(new_path)
     return snap.snapshot_id, new_path
 

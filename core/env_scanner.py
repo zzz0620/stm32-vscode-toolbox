@@ -544,14 +544,32 @@ def _probe_tool_version(tool_name: str, exe_path: str) -> str:
     return first_line[:64]
 
 
-def _extra_local_candidates(executable: str) -> list[Path]:
-    """补充扫描常见工具目录（如 E:\\Tools、ArmGNU、AppData 等），便于发现未加 PATH 的可用工具。"""
+def default_tools_root() -> str:
+    """自适应选择默认工具根目录：优先已存在的非 C 盘（E:/D:/F:），全无则降级 LOCALAPPDATA\\STM32_Tools。"""
+    for drive in ("E", "D", "F"):
+        if Path(f"{drive}:\\").exists():
+            return f"{drive}:\\Tools"
     local_appdata = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local"))
+    return str(local_appdata / "STM32_Tools")
+
+
+def _extra_local_candidates(executable: str) -> list[Path]:
+    """补充扫描常见工具目录（如 D:/E:\\Tools、ArmGNU、Program Files、AppData 等），便于发现未加 PATH 的可用工具。"""
+    local_appdata = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local"))
+    prog_files = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+    prog_files_x86 = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
     roots = [
         Path(r"E:\Tools"),
+        Path(r"D:\Tools"),
         Path(r"C:\ArmGNU"),
         Path(r"E:\Qt\Tools\CMake_64\bin"),
+        local_appdata / "STM32_Tools",
         local_appdata / "Programs" / "clangd",
+        prog_files / "CMake" / "bin",
+        prog_files / "LLVM" / "bin",
+        prog_files / "Arm GNU Toolchain",
+        prog_files_x86 / "Arm GNU Toolchain",
+        prog_files_x86 / "GNU Arm Embedded Toolchain",
     ]
     found: list[Path] = []
     for r in roots:
@@ -1041,3 +1059,100 @@ def scan_environment() -> EnvironmentReport:
         user_path_length=len(raw_user_path),
         hpm_sdks=hpm_sdks,
     )
+
+
+def generate_newcomer_acceptance_report(
+    env_report: EnvironmentReport,
+    ext_summary: Optional[dict] = None,
+    handshake_result: Optional[HandshakeResult] = None,
+    member_tag: str = "",
+) -> str:
+    """生成战队新人环境一键验收单（Markdown 纯文本，适合直接发群或存档交差）。"""
+    import socket
+    from datetime import datetime
+
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    host = socket.gethostname()
+    readiness = compute_readiness_summary(env_report)
+
+    blocking_items: list[str] = []
+    lines: list[str] = [
+        "# STM32 / 嵌入式 VS Code 开发环境验收单",
+        "",
+        f"- **成员/备注**：{member_tag.strip() or '（未填写）'}",
+        f"- **主机名**：`{host}`",
+        f"- **体检时间**：{now_str}",
+        "",
+        "## 1. 五项就绪总览",
+        "| 项目 | 状态 | 结论 |",
+        "|---|---|---|",
+    ]
+    badge_map = {"ok": "PASS", "warn": "WARN", "err": "FAIL"}
+    for name, status, detail in readiness:
+        lines.append(f"| {name} | **{badge_map.get(status, status)}** | {detail} |")
+        if status == "err":
+            blocking_items.append(f"{name}: {detail}")
+
+    lines.extend([
+        "",
+        "## 2. 核心工具链与 PATH 检测",
+        "| 工具 | 状态 | 版本 | 命中路径 | 冲突/说明 |",
+        "|---|---|---|---|---|",
+    ])
+    for t in env_report.tools:
+        issue_txt = "；".join(t.issues) if t.issues else "正常"
+        lines.append(
+            f"| `{t.name}` | {t.status.upper()} | {t.version or '-'} | `{t.active_path or '未找到'}` | {issue_txt} |"
+        )
+        if not t.found and t.name in ("arm-none-eabi-gcc", "cmake", "ninja", "clangd"):
+            blocking_items.append(f"缺少核心工具 `{t.name}`")
+
+    lines.extend([
+        "",
+        "## 3. IDE、SDK 与插件状态",
+        f"- **VS Code**：{'已安装 `' + env_report.vscode.code_cmd + '`' if env_report.vscode.found else '未找到'}",
+        f"- **STM32CubeMX**：{'已安装 `' + env_report.cubemx.exe_path + '`' if env_report.cubemx.found else '未检测到（如需生成工程请安装）'}",
+        f"- **Keil MDK-ARM**：{env_report.keil.note or ('已安装' if env_report.keil.found else '未安装（纯 VS Code 可不需要）')}",
+        f"- **先楫 HPM sdk_env**：{len(env_report.hpm_sdks)} 套" + (f"（最新：{env_report.hpm_sdks[0].display_label}）" if env_report.hpm_sdks else ""),
+        f"- **User PATH 长度**：{env_report.user_path_length} 字符",
+    ])
+
+    if ext_summary:
+        missing_ext = ext_summary.get("missing_bundle") or []
+        lines.append(
+            f"- **VS Code 核心插件全家桶**：{ext_summary.get('bundle_installed', 0)}/{ext_summary.get('bundle_total', 0)}"
+            + (f"（缺失：{', '.join(missing_ext)}）" if missing_ext else "（已齐全）")
+        )
+        lines.append(
+            f"- **冲突/冗余/孤儿插件**：冲突 {ext_summary.get('conflict_count', 0)} / 冗余 {ext_summary.get('redundant_count', 0)} / 孤儿 {ext_summary.get('orphan_count', 0)}"
+        )
+        if missing_ext:
+            blocking_items.append(f"缺失 VS Code 核心插件：{', '.join(missing_ext)}")
+        if ext_summary.get("conflict_count", 0) > 0:
+            blocking_items.append(f"存在 {ext_summary['conflict_count']} 个与 clangd 冲突的插件（建议卸载）")
+    else:
+        lines.append("- **VS Code 插件**：未扫描（建议切到第 2 页刷新后再导出）")
+
+    lines.extend(["", "## 4. 硬件下载器与 OpenOCD 握手"])
+    if env_report.probes:
+        for p in env_report.probes:
+            lines.append(f"- 下载器：`[{p.kind}]` {p.name}（推荐 `{p.recommended_interface}`）")
+    else:
+        lines.append("- 下载器：当前未接入 USB 下载器")
+    if env_report.com_ports:
+        com_list = ", ".join(f"{c.port}({c.name})" for c in env_report.com_ports[:6])
+        lines.append(f"- 串口：{com_list}")
+    if handshake_result is not None:
+        lines.append(f"- **OpenOCD 握手结果**：`[{handshake_result.status}]` {handshake_result.summary}")
+    else:
+        lines.append("- **OpenOCD 握手结果**：未执行（连板后可在第 1 页点击“执行硬件握手测试”）")
+
+    lines.extend(["", "## 5. 验收结论"])
+    if not blocking_items:
+        lines.append("- **[PASS] 环境验收通过，可直接开始 STM32 / 嵌入式开发。**")
+    else:
+        lines.append(f"- **[ACTION REQUIRED] 仍有 {len(blocking_items)} 项需处理：**")
+        for idx, b in enumerate(blocking_items, start=1):
+            lines.append(f"  {idx}. {b}")
+
+    return "\n".join(lines) + "\n"

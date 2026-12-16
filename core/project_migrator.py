@@ -5,12 +5,13 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import tempfile
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
-from core.backup import BackupManager, write_json_atomic
+from core.backup import BackupManager, read_jsonc_file, write_json_atomic
 from core.env_scanner import CREATE_NO_WINDOW
 
 # 常见 STM32 系列到 OpenOCD target 脚本映射
@@ -382,38 +383,88 @@ def scan_user_sources(
     return sorted(set(sources)), sorted(include_dirs)
 
 
+def _find_cmake_call_span(
+    content: str,
+    directive: str,
+    require_private: bool = True,
+) -> Optional[tuple[int, int, int]]:
+    """通过括号深度配对定位 directive(${CMAKE_PROJECT_NAME} ...) 块（跳过注释与引号字符串）。
+
+    返回 (match_start, body_start, close_paren_index)，未找到返回 None。
+    """
+    priv_part = r"\s+PRIVATE\b" if require_private else r""
+    head_pat = re.compile(rf"{directive}\s*\(\s*\$\{{CMAKE_PROJECT_NAME\}}{priv_part}")
+    m = head_pat.search(content)
+    if not m:
+        return None
+
+    open_idx = content.find("(", m.start())
+    if open_idx == -1:
+        return None
+
+    depth = 1
+    i = open_idx + 1
+    n = len(content)
+    in_str = False
+    while i < n:
+        ch = content[i]
+        if in_str:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == "#":
+            nl = content.find("\n", i)
+            i = n if nl == -1 else nl + 1
+            continue
+        if ch == '"':
+            in_str = True
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return m.start(), m.end(), i
+        i += 1
+    return None
+
+
 def _inject_items_into_cmake_block(
     content: str,
     directive: str,
     items: list[str],
     fallback_anchor: str = "add_executable(",
 ) -> tuple[str, list[str]]:
-    """向 CMakeLists.txt 指定的 target_xxx(${CMAKE_PROJECT_NAME} PRIVATE ...) 块中去重追加条目。"""
+    """向 CMakeLists.txt 指定的 target_xxx(${CMAKE_PROJECT_NAME} PRIVATE ...) 块中安全去重追加条目。"""
     if not items:
         return content, []
 
-    pattern = re.compile(
-        rf"({directive}\s*\(\s*\$\{{CMAKE_PROJECT_NAME\}}\s+PRIVATE\b)(.*?)(\))",
-        re.DOTALL,
-    )
-    match = pattern.search(content)
+    span = _find_cmake_call_span(content, directive, require_private=True)
+    if span is not None:
+        m_start, body_start, close_idx = span
+        header = content[m_start:body_start]
+        body = content[body_start:close_idx]
+        existing_tokens: set[str] = set()
+        for line in body.splitlines():
+            code_part = line.split("#", 1)[0].strip()
+            if not code_part:
+                continue
+            for tok in re.findall(r'"[^"]+"|\S+', code_part):
+                existing_tokens.add(tok.strip().strip('"'))
 
-    if match:
-        header, body, closing = match.group(1), match.group(2), match.group(3)
-        existing_tokens = {
-            tok.strip().strip('"')
-            for line in body.splitlines()
-            for tok in [line.split("#", 1)[0].strip()]
-            if tok
-        }
         added = [item for item in items if item not in existing_tokens]
         if not added:
             return content, []
 
         addition_lines = "".join(f"    {item}\n" for item in added)
         new_body = body.rstrip() + "\n" + addition_lines
-        new_block = f"{header}{new_body}{closing}"
-        return content[: match.start()] + new_block + content[match.end() :], added
+        new_block = f"{header}{new_body})"
+        return content[:m_start] + new_block + content[close_idx + 1 :], added
 
     # 若原文件未包含该指令块，则自动补充
     block = (
@@ -464,8 +515,8 @@ def generate_clangd_for_cmake(
 ) -> Path:
     """为 CubeMX CMake 工程生成 .clangd（含 Drivers/.* 孤立头文件假报错静默规则）。"""
     target = Path(project_dir) / ".clangd"
-    if backup_mgr is not None and target.exists():
-        backup_mgr.backup_file(target, tag="clangd_cmake", description="覆盖 .clangd 前备份")
+    if backup_mgr is not None:
+        backup_mgr.backup_file(target, tag="clangd_cmake", description="更新 .clangd 前备份")
 
     content = (
         "CompileFlags:\n"
@@ -483,6 +534,172 @@ def generate_clangd_for_cmake(
     return target
 
 
+def merge_vscode_tasks_file(
+    tasks_path: Path | str,
+    new_tasks: list[dict],
+    merge_existing: bool = False,
+    backup_mgr: Optional[BackupManager] = None,
+    backup_tag: str = "vscode_tasks",
+) -> Path:
+    """写入或按 label 幂等合并 .vscode/tasks.json（Monorepo 多板共存不互相覆盖）。"""
+    p = Path(tasks_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if backup_mgr is not None:
+        backup_mgr.backup_file(p, tag=backup_tag, description=f"更新 {p.name} 前备份")
+
+    base_obj: dict = {}
+    merged_tasks: list[dict] = []
+    if merge_existing and p.is_file():
+        existing = read_jsonc_file(p, default={})
+        if isinstance(existing, dict):
+            base_obj = dict(existing)
+            if isinstance(existing.get("tasks"), list):
+                new_labels = {str(t.get("label", "")) for t in new_tasks if isinstance(t, dict)}
+                for item in existing["tasks"]:
+                    if isinstance(item, dict) and str(item.get("label", "")) not in new_labels:
+                        merged_tasks.append(item)
+    merged_tasks.extend(new_tasks)
+
+    # 若工作区存在多个 build 组任务（典型多板 Monorepo），不强抢 isDefault，让 Ctrl+Shift+B 弹出选择列表
+    build_indices = [
+        idx
+        for idx, t in enumerate(merged_tasks)
+        if isinstance(t, dict)
+        and (t.get("group") == "build" or (isinstance(t.get("group"), dict) and t["group"].get("kind") == "build"))
+    ]
+    if len(build_indices) > 1:
+        for idx in build_indices:
+            merged_tasks[idx]["group"] = "build"
+
+    base_obj.setdefault("version", "2.0.0")
+    base_obj["tasks"] = merged_tasks
+    write_json_atomic(p, base_obj, indent=2)
+    return p
+
+
+def merge_vscode_launch_file(
+    launch_path: Path | str,
+    new_configs: list[dict],
+    merge_existing: bool = False,
+    backup_mgr: Optional[BackupManager] = None,
+    backup_tag: str = "vscode_launch",
+) -> Path:
+    """写入或按 name 幂等合并 .vscode/launch.json（保留 compounds / inputs 等顶层键）。"""
+    p = Path(launch_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if backup_mgr is not None:
+        backup_mgr.backup_file(p, tag=backup_tag, description=f"更新 {p.name} 前备份")
+
+    base_obj: dict = {}
+    merged_configs: list[dict] = []
+    if merge_existing and p.is_file():
+        existing = read_jsonc_file(p, default={})
+        if isinstance(existing, dict):
+            base_obj = dict(existing)
+            if isinstance(existing.get("configurations"), list):
+                new_names = {str(c.get("name", "")) for c in new_configs if isinstance(c, dict)}
+                for item in existing["configurations"]:
+                    if isinstance(item, dict) and str(item.get("name", "")) not in new_names:
+                        merged_configs.append(item)
+    merged_configs.extend(new_configs)
+
+    base_obj.setdefault("version", "0.2.0")
+    base_obj["configurations"] = merged_configs
+    write_json_atomic(p, base_obj, indent=2)
+    return p
+
+
+def _rel_workspace_subdir(project_dir: Path, workspace_root: Optional[Path | str]) -> tuple[Path, str]:
+    """返回 (目标工作区根目录, 子工程相对 POSIX 路径; 同目录时为 '.')。"""
+    proj = project_dir.resolve()
+    if not workspace_root:
+        return proj, "."
+    ws = Path(workspace_root).resolve()
+    if ws == proj:
+        return ws, "."
+    try:
+        rel = proj.relative_to(ws).as_posix()
+        return ws, rel
+    except ValueError:
+        return ws, proj.as_posix()
+
+
+def generate_stm32_workspace_settings(
+    project_dir: Path | str,
+    ninja_path: str = "",
+    openocd_path: str = "",
+    arm_gcc_bin_dir: str = "",
+    build_dir: str = "build/Debug",
+    workspace_root: Optional[Path | str] = None,
+    portable_mode: bool = False,
+    backup_mgr: Optional[BackupManager] = None,
+) -> Path:
+    """为 STM32 CubeMX CMake 工程生成/合并 .vscode/settings.json（支持 Monorepo 总仓合并与团队零硬编码模式）。"""
+    proj = Path(project_dir).resolve()
+    ws_dir, rel_sub = _rel_workspace_subdir(proj, workspace_root)
+    is_monorepo = rel_sub != "."
+
+    vscode_dir = ws_dir / ".vscode"
+    vscode_dir.mkdir(parents=True, exist_ok=True)
+    settings_path = vscode_dir / "settings.json"
+
+    if backup_mgr is not None:
+        backup_mgr.backup_file(settings_path, tag="stm32_ws_settings", description="更新 STM32 工程 settings.json 前备份")
+
+    existing = read_jsonc_file(settings_path, default={})
+    if not isinstance(existing, dict):
+        existing = {}
+
+    patch: dict = {
+        "cmake.configureOnOpen": True,
+        "cmake.generator": "Ninja",
+        "cmake.exportCompileCommandsFile": True,
+        "cmake.statusbar.advanced": {
+            "debug": {"visibility": "hidden"},
+            "launch": {"visibility": "hidden"},
+        },
+        "editor.inlayHints.enabled": "offUnlessPressed",
+    }
+
+    if is_monorepo:
+        # 自动维护 cmake.sourceDirectory（单子工程为字符串，多子工程自动升级为数组）
+        src_entry = f"${{workspaceFolder}}/{rel_sub}" if not re.match(r"^[A-Za-z]:", rel_sub) else rel_sub
+        prev_src = existing.get("cmake.sourceDirectory")
+        if isinstance(prev_src, list):
+            dirs = [str(x) for x in prev_src if str(x).strip()]
+            if src_entry not in dirs:
+                dirs.append(src_entry)
+            patch["cmake.sourceDirectory"] = dirs
+        elif isinstance(prev_src, str) and prev_src.strip() and prev_src.strip() != src_entry:
+            patch["cmake.sourceDirectory"] = [prev_src.strip(), src_entry]
+        else:
+            patch["cmake.sourceDirectory"] = src_entry
+    else:
+        # 单工程模式不写死 --compile-commands-dir，由 .clangd 自治，保持与其他子工程兼容
+        patch["clangd.arguments"] = [
+            "--background-index",
+            "--completion-style=detailed",
+            "--header-insertion=never",
+            "--query-driver=**/*arm-none-eabi-gcc*,**/*gcc*",
+        ]
+
+    # 非团队共享模式才把本机绝对路径写入工作区 settings.json；团队共享模式下统一走 User settings.json
+    if not portable_mode:
+        if ninja_path:
+            cmake_cfg = dict(existing.get("cmake.configureSettings") or {})
+            cmake_cfg["CMAKE_MAKE_PROGRAM"] = ninja_path.replace("\\", "/")
+            patch["cmake.configureSettings"] = cmake_cfg
+        if openocd_path:
+            patch["cortex-debug.openocdPath"] = openocd_path.replace("\\", "/")
+        if arm_gcc_bin_dir:
+            patch["cortex-debug.armToolchainPath"] = arm_gcc_bin_dir.replace("\\", "/")
+
+    merged = dict(existing)
+    merged.update(patch)
+    write_json_atomic(settings_path, merged, indent=2)
+    return settings_path
+
+
 def generate_vscode_tasks_and_launch(
     project_dir: Path | str,
     project_name: str,
@@ -493,74 +710,121 @@ def generate_vscode_tasks_and_launch(
     elf_rel_path: Optional[str] = None,
     enable_rtos: bool = False,
     enable_rtt: bool = False,
+    workspace_root: Optional[Path | str] = None,
+    portable_mode: bool = False,
+    task_prefix: str = "",
+    merge_existing: bool = False,
     backup_mgr: Optional[BackupManager] = None,
 ) -> tuple[Path, Path]:
-    """生成 .vscode/tasks.json 与 .vscode/launch.json（开启 liveWatch + SVD + 下载器优先排序）。"""
-    root = Path(project_dir)
-    vscode_dir = root / ".vscode"
-    vscode_dir.mkdir(parents=True, exist_ok=True)
+    """生成或合并 .vscode/tasks.json（无回显单行摘要 + Rebuild + Flash）与 launch.json（liveWatch + SVD + RTOS/RTT）。"""
+    proj = Path(project_dir).resolve()
+    ws_dir, rel_sub = _rel_workspace_subdir(proj, workspace_root)
+    is_monorepo = rel_sub != "."
+    should_merge = merge_existing or is_monorepo
 
+    vscode_dir = ws_dir / ".vscode"
+    vscode_dir.mkdir(parents=True, exist_ok=True)
     tasks_path = vscode_dir / "tasks.json"
     launch_path = vscode_dir / "launch.json"
 
-    if backup_mgr is not None:
-        if tasks_path.exists():
-            backup_mgr.backup_file(tasks_path, tag="vscode_tasks", description="覆盖工程 tasks.json 前备份")
-        if launch_path.exists():
-            backup_mgr.backup_file(launch_path, tag="vscode_launch", description="覆盖工程 launch.json 前备份")
+    if portable_mode:
+        ocd_cmd = "${config:cortex-debug.openocdPath}"
+        # 按具体 SVD 文件名拼接 ${config:embedded.svdDir}/<name>，支持 Monorepo 中 F4/H7 多板各自独立 SVD
+        svd_val = f"${{config:embedded.svdDir}}/{Path(svd_path).name}" if svd_path else ""
+    else:
+        ocd_cmd = openocd_path.replace("\\", "/") if openocd_path else "openocd"
+        svd_val = svd_path.replace("\\", "/") if svd_path else ""
 
-    ocd_posix = openocd_path.replace("\\", "/") if openocd_path else "openocd"
     elf_rel = elf_rel_path or f"build/Debug/{project_name}.elf"
+    if is_monorepo:
+        cwd_var = f"${{workspaceFolder}}/{rel_sub}" if not re.match(r"^[A-Za-z]:", rel_sub) else rel_sub
+        exec_var = f"{cwd_var}/{elf_rel}"
+    else:
+        cwd_var = "${workspaceFolder}"
+        exec_var = f"${{workspaceFolder}}/{elf_rel}"
 
-    tasks_data = {
-        "version": "2.0.0",
-        "tasks": [
-            {
-                "label": "CMake: Build Debug",
-                "type": "shell",
-                "command": "cmake",
-                "args": ["--build", "--preset", "Debug"],
-                "group": {"kind": "build", "isDefault": True},
-                "problemMatcher": ["$gcc"],
-            },
-            {
-                "label": "Flash (OpenOCD DAP-Link)",
-                "type": "shell",
-                "dependsOn": "CMake: Build Debug",
-                "command": ocd_posix,
-                "args": [
-                    "-f",
-                    "interface/cmsis-dap.cfg",
-                    "-f",
-                    target_cfg,
-                    "-c",
-                    f"program {elf_rel} verify reset exit",
-                ],
-                "problemMatcher": [],
-            },
-            {
-                "label": "Flash (OpenOCD ST-Link)",
-                "type": "shell",
-                "dependsOn": "CMake: Build Debug",
-                "command": ocd_posix,
-                "args": [
-                    "-f",
-                    "interface/stlink.cfg",
-                    "-f",
-                    target_cfg,
-                    "-c",
-                    f"program {elf_rel} verify reset exit",
-                ],
-                "problemMatcher": [],
-            },
-        ],
-    }
+    prefix = task_prefix.strip()
+    if not prefix and is_monorepo:
+        prefix = f"{project_name}: "
+    elif prefix and not prefix.endswith(" "):
+        prefix = prefix + " "
+
+    build_label = f"{prefix}Build Debug" if prefix else "CMake: Build Debug"
+    rebuild_label = f"{prefix}Rebuild Debug" if prefix else "CMake: Rebuild Debug"
+    flash_dap_label = f"{prefix}Flash (OpenOCD DAP-Link)" if prefix else "Flash (OpenOCD DAP-Link)"
+    flash_st_label = f"{prefix}Flash (OpenOCD ST-Link)" if prefix else "Flash (OpenOCD ST-Link)"
+
+    def _make_cmake_cmd(clean_first: bool, title: str) -> str:
+        extra = " --clean-first" if clean_first else ""
+        return (
+            f"cmake --build --preset Debug{extra}; "
+            f"if ($LASTEXITCODE -eq 0) {{ "
+            f"$f = Get-Item '{elf_rel}'; "
+            f"Write-Host \"[OK] {title}成功 - {project_name}.elf $([math]::Round($f.Length/1KB,1)) KB - 更新时间 $($f.LastWriteTime)\" -ForegroundColor Green "
+            f"}} else {{ "
+            f"Write-Host \"[FAIL] {title}失败 (退出码 $LASTEXITCODE)\" -ForegroundColor Red; exit $LASTEXITCODE }}"
+        )
+
+    cwd_opt = {"options": {"cwd": cwd_var}} if is_monorepo else {}
+    new_tasks = [
+        {
+            "label": build_label,
+            "type": "shell",
+            "command": _make_cmake_cmd(False, f"{project_name} Debug 编译"),
+            **cwd_opt,
+            "group": "build" if is_monorepo else {"kind": "build", "isDefault": True},
+            "presentation": {"echo": False, "clear": True},
+            "problemMatcher": ["$gcc"],
+        },
+        {
+            "label": rebuild_label,
+            "type": "shell",
+            "command": _make_cmake_cmd(True, f"{project_name} Debug 全量重编"),
+            **cwd_opt,
+            "presentation": {"echo": False, "clear": True},
+            "problemMatcher": ["$gcc"],
+        },
+        {
+            "label": flash_dap_label,
+            "type": "shell",
+            "dependsOn": build_label,
+            "command": ocd_cmd,
+            "args": [
+                "-f",
+                "interface/cmsis-dap.cfg",
+                "-f",
+                target_cfg,
+                "-c",
+                f'program "{elf_rel}" verify reset exit',
+            ],
+            **cwd_opt,
+            "presentation": {"echo": False, "clear": False},
+            "problemMatcher": [],
+        },
+        {
+            "label": flash_st_label,
+            "type": "shell",
+            "dependsOn": build_label,
+            "command": ocd_cmd,
+            "args": [
+                "-f",
+                "interface/stlink.cfg",
+                "-f",
+                target_cfg,
+                "-c",
+                f'program "{elf_rel}" verify reset exit',
+            ],
+            **cwd_opt,
+            "presentation": {"echo": False, "clear": False},
+            "problemMatcher": [],
+        },
+    ]
 
     def _make_launch_entry(label: str, iface_cfg: str) -> dict:
         entry: dict = {
             "name": f"Debug {project_name} ({label} + OpenOCD)",
-            "cwd": "${workspaceFolder}",
-            "executable": f"${{workspaceFolder}}/{elf_rel}",
+            "cwd": cwd_var,
+            "executable": exec_var,
             "request": "launch",
             "type": "cortex-debug",
             "runToEntryPoint": "main",
@@ -570,10 +834,10 @@ def generate_vscode_tasks_and_launch(
                 "enabled": True,
                 "samplesPerSecond": 4,
             },
-            "preLaunchTask": "CMake: Build Debug",
+            "preLaunchTask": build_label,
         }
-        if svd_path:
-            entry["svdFile"] = svd_path.replace("\\", "/")
+        if svd_val:
+            entry["svdFile"] = svd_val
         if enable_rtos:
             entry["rtos"] = "FreeRTOS"
         if enable_rtt:
@@ -586,15 +850,10 @@ def generate_vscode_tasks_and_launch(
 
     dap_cfg = _make_launch_entry("DAP-Link", "interface/cmsis-dap.cfg")
     stlink_cfg = _make_launch_entry("ST-Link", "interface/stlink.cfg")
-
     configs = [stlink_cfg, dap_cfg] if probe_type.lower().startswith("stlink") else [dap_cfg, stlink_cfg]
-    launch_data = {
-        "version": "0.2.0",
-        "configurations": configs,
-    }
 
-    write_json_atomic(tasks_path, tasks_data, indent=2)
-    write_json_atomic(launch_path, launch_data, indent=2)
+    merge_vscode_tasks_file(tasks_path, new_tasks, merge_existing=should_merge, backup_mgr=backup_mgr)
+    merge_vscode_launch_file(launch_path, configs, merge_existing=should_merge, backup_mgr=backup_mgr)
     return tasks_path, launch_path
 
 
@@ -1118,9 +1377,9 @@ def parse_uvprojx(uvprojx_path: Path | str) -> UvprojxInfo:
 
         if rel.lower().endswith((".c", ".cpp", ".cc", ".cxx")):
             all_sources.append(rel)
-            # 识别业务代码：非 Drivers/Middlewares/Core 官方生成文件
+            # 识别业务代码：排除 Drivers/Middlewares/Core/Src/Inc/MDK-ARM 官方生成目录
             top = rel.split("/", 1)[0].lower()
-            if top not in ("drivers", "middlewares", "core", "mdk-arm"):
+            if top not in ("drivers", "middlewares", "core", "src", "inc", "mdk-arm"):
                 user_sources.append(rel)
 
     if skipped_files:
@@ -1157,8 +1416,8 @@ def generate_clangd_for_keil_mode_a(
     """模式 A（零侵入）：在旧 Keil 工程根目录生成自包含 .clangd，0 红线毫秒跳转。"""
     root = Path(info.project_root)
     target = root / ".clangd"
-    if backup_mgr is not None and target.exists():
-        backup_mgr.backup_file(target, tag="clangd_keil_mode_a", description="覆盖 Keil 模式 A .clangd 前备份")
+    if backup_mgr is not None:
+        backup_mgr.backup_file(target, tag="clangd_keil_mode_a", description="更新 Keil 模式 A .clangd 前备份")
 
     flags: list[str] = [
         "--target=arm-none-eabi",
@@ -1207,26 +1466,47 @@ def migrate_keil_to_cmake_mode_b(
     backup_mgr: Optional[BackupManager] = None,
 ) -> dict[str, list[str]]:
     """模式 B（迁入 CMake）：将旧 Keil 提取的业务 .c、业务头文件路径与额外宏合并写入新 CMakeLists.txt。"""
-    # 过滤掉 Keil RVDS 移植目录与 CubeMX 已管理的 Drivers/Core/Middlewares
+    target_root = Path(target_cmake_path).resolve().parent
+    # 若存在 CubeMX 生成的子 CMakeLists.txt，读取其已包含的源码以避免任何重复编译
+    cubemx_cmake = target_root / "cmake" / "stm32cubemx" / "CMakeLists.txt"
+    cubemx_text = cubemx_cmake.read_text(encoding="utf-8", errors="ignore").lower() if cubemx_cmake.is_file() else ""
+
+    src_root = Path(info.project_root).resolve()
+    filtered_sources: list[str] = []
+    for src in info.user_sources:
+        # 跳过已被 stm32cubemx 编译的同名相对路径文件或两端均不存在的失效条目
+        if (target_root / src).is_file() or (src_root / src).is_file():
+            if cubemx_text and f"/{src.lower()}" in cubemx_text:
+                continue
+            filtered_sources.append(src)
+
+    # 过滤掉 Keil RVDS 移植目录与 CubeMX 已管理的 Drivers/Core/Middlewares/Inc/Src
     filtered_includes: list[str] = []
     for inc in info.include_paths:
         low = inc.lower()
         top = low.split("/", 1)[0]
-        if "rvds" in low or top in ("drivers", "middlewares", "core", "mdk-arm"):
+        if "rvds" in low or top in ("drivers", "middlewares", "core", "inc", "src", "mdk-arm"):
             continue
-        filtered_includes.append(inc)
+        if (target_root / inc).is_dir() or (src_root / inc).is_dir():
+            filtered_includes.append(inc)
 
-    # 过滤掉 CubeMX 已默认定义的 STM32 系列宏与 USE_HAL_DRIVER，保留用户业务宏
+    # 过滤掉 CubeMX 默认宏与 Keil 专属编译器宏（如 __CC_ARM，若带入 GCC 会破坏 CMSIS 编译器分支）
+    keil_only_prefixes = ("__CC_ARM", "__ARMCC_", "__UVISION", "__TARGET_FPU", "__FPU_USED")
     filtered_defines: list[str] = []
+    seen_defs: set[str] = set()
     for d in info.defines:
         up = d.upper()
         if up == "USE_HAL_DRIVER" or up.startswith("STM32"):
             continue
-        filtered_defines.append(d)
+        if any(up.startswith(pref) for pref in keil_only_prefixes):
+            continue
+        if d not in seen_defs:
+            seen_defs.add(d)
+            filtered_defines.append(d)
 
     result = inject_cmake_lists(
         cmake_path=target_cmake_path,
-        sources=info.user_sources,
+        sources=filtered_sources,
         include_dirs=filtered_includes,
         defines=filtered_defines,
         backup_mgr=backup_mgr,
@@ -1234,3 +1514,600 @@ def migrate_keil_to_cmake_mode_b(
     result["skipped_files"] = list(info.skipped_files)
     result["warnings"] = list(info.warnings)
     return result
+
+
+# ----------------------------------------------------------------------
+# P0-3：Keil -> GCC 迁移兼容体检与本地 CMSIS-DSP 自动编库
+# ----------------------------------------------------------------------
+@dataclass
+class KeilGccCompatIssue:
+    category: str       # "stdint_conflict" | "keil_keyword" | "cmsis_dsp" | "rvds_residual"
+    severity: str       # "error" | "warning" | "info"
+    file_rel: str
+    line_no: int
+    detail: str
+    suggestion: str
+
+
+@dataclass
+class KeilGccCompatReport:
+    project_dir: str
+    issues: list[KeilGccCompatIssue] = field(default_factory=list)
+    needs_cmsis_dsp: bool = False
+    has_packed_usage: bool = False
+    has_manual_stdint: bool = False
+    has_gcc_dsp_lib: bool = False
+    summary: str = ""
+
+
+_MANUAL_STDINT_RE = re.compile(
+    r"^\s*typedef\s+(?:signed|unsigned)\s+(?:char|short|int|long)\b[^;]*\b(u?int(?:8|16|32|64)_t)\s*;"
+)
+_KEIL_KEYWORD_RE = re.compile(r"\b(__packed|__align\s*\(|__irq)\b")
+_ARM_MATH_INC_RE = re.compile(r'#\s*include\s*[<"]arm_math\.h[>"]')
+
+
+def scan_keil_gcc_compatibility(
+    project_dir: Path | str,
+    uvprojx_info: Optional[UvprojxInfo] = None,
+) -> KeilGccCompatReport:
+    """扫描旧 Keil 迁入 GCC 14 的四大高频兼容性坑并输出行号级诊断报告。"""
+    root = Path(project_dir).resolve()
+    if not root.is_dir():
+        raise FileNotFoundError(f"工程目录不存在：{root}")
+
+    skip_dirs = {
+        "drivers",
+        "middlewares",
+        "build",
+        ".git",
+        ".cache",
+        "mdk-arm",
+        "output",
+        "cmake",
+        ".vscode",
+    }
+
+    issues: list[KeilGccCompatIssue] = []
+    needs_dsp = False
+    has_packed = False
+    has_manual_stdint = False
+
+    # 检查 CMakeLists.txt 是否已链接 GCC CMSIS-DSP 静态库，或工程内是否已有 .a
+    cmake_file = root / "CMakeLists.txt"
+    cmake_text = cmake_file.read_text(encoding="utf-8", errors="ignore") if cmake_file.is_file() else ""
+    has_gcc_dsp_lib = bool(re.search(r"libarm_cortexM[0-9a-zA-Z_]*math.*\.a", cmake_text, re.IGNORECASE))
+    if "ARM_MATH_CM" in cmake_text:
+        needs_dsp = True
+    if uvprojx_info and any(d.upper().startswith("ARM_MATH_CM") for d in uvprojx_info.defines):
+        needs_dsp = True
+
+    # 检查 RVDS 残留
+    rvds_dir = root / "Middlewares" / "Third_Party" / "FreeRTOS" / "Source" / "portable" / "RVDS"
+    if rvds_dir.is_dir():
+        issues.append(
+            KeilGccCompatIssue(
+                category="rvds_residual",
+                severity="warning",
+                file_rel=rvds_dir.relative_to(root).as_posix(),
+                line_no=0,
+                detail="检测到 Keil FreeRTOS RVDS 移植目录残留",
+                suggestion="确保 CMake 只编译 portable/GCC 移植层（勿把 portable/RVDS 加入 Include 或源码）",
+            )
+        )
+
+    packed_hits = 0
+    for cur_dir, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d.lower() not in skip_dirs]
+        for fname in filenames:
+            low = fname.lower()
+            if not low.endswith((".c", ".h", ".cpp", ".hpp")):
+                continue
+            fpath = Path(cur_dir) / fname
+            rel = fpath.relative_to(root).as_posix()
+            try:
+                lines = fpath.read_text(encoding="utf-8", errors="ignore").splitlines()
+            except OSError:
+                continue
+            file_packed_reported = False
+            for idx, line in enumerate(lines, start=1):
+                stripped = line.strip()
+                if stripped.startswith("//"):
+                    continue
+                m_std = _MANUAL_STDINT_RE.search(line)
+                if m_std:
+                    has_manual_stdint = True
+                    issues.append(
+                        KeilGccCompatIssue(
+                            category="stdint_conflict",
+                            severity="error",
+                            file_rel=rel,
+                            line_no=idx,
+                            detail=f"手写 typedef {m_std.group(1)} 与 GCC newlib <stdint.h> 冲突",
+                            suggestion="改用 #include <stdint.h> 替换手写基础整数 typedef（Keil 与 GCC 双向兼容）",
+                        )
+                    )
+                if not file_packed_reported:
+                    m_kw = _KEIL_KEYWORD_RE.search(line)
+                    if m_kw:
+                        has_packed = True
+                        packed_hits += 1
+                        file_packed_reported = True
+                        if packed_hits <= 15:
+                            issues.append(
+                                KeilGccCompatIssue(
+                                    category="keil_keyword",
+                                    severity="warning",
+                                    file_rel=rel,
+                                    line_no=idx,
+                                    detail=f"检测到 Keil 专属关键字 {m_kw.group(1)}",
+                                    suggestion="改为 struct __attribute__((packed)) 或 CMSIS 通用 __PACKED_STRUCT（Keil/GCC 双向兼容）；切勿将 __packed 定义为空宏以免破坏通信协议字节对齐",
+                                )
+                            )
+                if not needs_dsp and _ARM_MATH_INC_RE.search(line):
+                    needs_dsp = True
+
+    if needs_dsp and not has_gcc_dsp_lib:
+        issues.append(
+            KeilGccCompatIssue(
+                category="cmsis_dsp",
+                severity="error",
+                file_rel="CMakeLists.txt",
+                line_no=0,
+                detail="工程引用了 arm_math.h / ARM_MATH_CM*，但未链接 GCC 版 CMSIS-DSP 静态库 (.a)",
+                suggestion="点击「一键编译并链接本地 CMSIS-DSP 静态库 (.a)」，利用本机 Arm Packs 源码自动生成",
+            )
+        )
+
+    err_cnt = sum(1 for x in issues if x.severity == "error")
+    warn_cnt = sum(1 for x in issues if x.severity == "warning")
+    if not issues:
+        summary = "Keil → GCC 兼容体检通过：未发现 stdint 冲突、Keil 专属关键字或 CMSIS-DSP 缺库风险。"
+    else:
+        summary = f"共检出 {len(issues)} 项兼容风险（阻断级 {err_cnt} 项 / 警告 {warn_cnt} 项）。"
+
+    return KeilGccCompatReport(
+        project_dir=str(root),
+        issues=issues,
+        needs_cmsis_dsp=needs_dsp,
+        has_packed_usage=has_packed,
+        has_manual_stdint=has_manual_stdint,
+        has_gcc_dsp_lib=has_gcc_dsp_lib,
+        summary=summary,
+    )
+
+
+def _find_latest_pack_subdir(packs_root: Path, rel_glob: str) -> Optional[Path]:
+    matches = [p for p in packs_root.glob(rel_glob) if p.is_dir()]
+    if not matches:
+        return None
+
+    def _ver_key(p: Path) -> tuple[int, ...]:
+        nums = re.findall(r"\d+", p.parent.name if p.name in ("Source", "Include") else p.name)
+        return tuple(int(x) for x in nums) if nums else (0,)
+
+    matches.sort(key=_ver_key, reverse=True)
+    return matches[0]
+
+
+def build_cmsis_dsp_gcc_static_lib(
+    project_dir: Path | str,
+    arm_gcc_bin_dir: str,
+    mcpu: str = "cortex-m4",
+    packs_dir: str = "",
+    out_rel: str = "",
+    link_to_cmake: bool = True,
+    backup_mgr: Optional[BackupManager] = None,
+) -> dict[str, object]:
+    """基于本机 Arm Packs 中的官方 ARM.CMSIS-DSP 源码，编译自包含 GCC 静态库 (.a) 并可选写入 CMakeLists.txt。"""
+    proj = Path(project_dir).resolve()
+    gcc_bin = Path(arm_gcc_bin_dir)
+    gcc_exe = gcc_bin / "arm-none-eabi-gcc.exe"
+    ar_exe = gcc_bin / "arm-none-eabi-ar.exe"
+    if not gcc_exe.is_file() or not ar_exe.is_file():
+        raise FileNotFoundError(f"未找到 arm-none-eabi-gcc / ar：{gcc_bin}")
+
+    # 定位本地 ARM CMSIS-DSP 与 CMSIS Core 源码
+    packs_candidates = []
+    if packs_dir:
+        packs_candidates.append(Path(packs_dir))
+    packs_candidates.append(Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local")) / "Arm" / "Packs")
+
+    dsp_root: Optional[Path] = None
+    core_inc: Optional[Path] = None
+    for pk in packs_candidates:
+        if not pk.is_dir():
+            continue
+        if dsp_root is None:
+            dsp_root = _find_latest_pack_subdir(pk, "ARM/CMSIS-DSP/*")
+        if core_inc is None:
+            cand_core = _find_latest_pack_subdir(pk, "ARM/CMSIS/*/CMSIS/Core/Include")
+            if cand_core:
+                core_inc = cand_core
+
+    if dsp_root is None or not (dsp_root / "Source").is_dir():
+        raise FileNotFoundError(
+            "未在本机 Arm Packs 中找到 ARM/CMSIS-DSP 源码目录；请先在第 3 页安装 ARM.CMSIS-DSP Pack。"
+        )
+    if core_inc is None:
+        # 兜底使用工程自身的 Drivers/CMSIS/Include
+        fallback_core = proj / "Drivers" / "CMSIS" / "Include"
+        if fallback_core.is_dir():
+            core_inc = fallback_core
+        else:
+            raise FileNotFoundError("未找到 CMSIS Core/Include 目录。")
+
+    mcpu_low = mcpu.lower()
+    arch_presets = {
+        "cortex-m4": (["-mcpu=cortex-m4", "-mfpu=fpv4-sp-d16", "-mfloat-abi=hard", "-DARM_MATH_CM4", "-D__FPU_PRESENT=1U"], "libarm_cortexM4lf_math_gcc.a"),
+        "cortex-m7": (["-mcpu=cortex-m7", "-mfpu=fpv5-d16", "-mfloat-abi=hard", "-DARM_MATH_CM7", "-D__FPU_PRESENT=1U"], "libarm_cortexM7lfdp_math_gcc.a"),
+        "cortex-m33": (["-mcpu=cortex-m33", "-mfpu=fpv5-sp-d16", "-mfloat-abi=hard", "-DARM_MATH_CM33", "-D__FPU_PRESENT=1U"], "libarm_cortexM33lf_math_gcc.a"),
+        "cortex-m3": (["-mcpu=cortex-m3", "-mfloat-abi=soft", "-DARM_MATH_CM3", "-D__FPU_PRESENT=0U"], "libarm_cortexM3l_math_gcc.a"),
+        "cortex-m0": (["-mcpu=cortex-m0", "-mfloat-abi=soft", "-DARM_MATH_CM0", "-D__FPU_PRESENT=0U"], "libarm_cortexM0l_math_gcc.a"),
+        "cortex-m0plus": (["-mcpu=cortex-m0plus", "-mfloat-abi=soft", "-DARM_MATH_CM0PLUS", "-D__FPU_PRESENT=0U"], "libarm_cortexM0plusl_math_gcc.a"),
+    }
+    arch_flags, default_lib_name = arch_presets.get(mcpu_low, arch_presets["cortex-m4"])
+
+    # 核心必备浮点 DSP 源码 + 自动扫描工程 .c/.cpp/.h/.hpp 中额外引用的 arm_* 函数
+    src_root = dsp_root / "Source"
+    core_rel_sources = [
+        "FastMathFunctions/arm_sin_f32.c",
+        "FastMathFunctions/arm_cos_f32.c",
+        "CommonTables/arm_common_tables.c",
+        "MatrixFunctions/arm_mat_init_f32.c",
+        "MatrixFunctions/arm_mat_add_f32.c",
+        "MatrixFunctions/arm_mat_sub_f32.c",
+        "MatrixFunctions/arm_mat_mult_f32.c",
+        "MatrixFunctions/arm_mat_trans_f32.c",
+        "MatrixFunctions/arm_mat_inverse_f32.c",
+        "MatrixFunctions/arm_mat_scale_f32.c",
+    ]
+    used_syms: set[str] = set()
+    for p in proj.rglob("*"):
+        if not p.is_file() or p.suffix.lower() not in (".c", ".cpp", ".cc", ".h", ".hpp"):
+            continue
+        low_parts = {part.lower() for part in p.parts}
+        if low_parts & {"drivers", "middlewares", "build", ".git", "output"}:
+            continue
+        try:
+            txt = p.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        used_syms.update(re.findall(r"\b(arm_[a-z0-9_]+_(?:f32|f64|q31|q15|q7))\b", txt))
+
+    c_files: list[Path] = []
+    seen_c: set[str] = set()
+    for rel in core_rel_sources:
+        fp = src_root / rel
+        if fp.is_file() and fp.name not in seen_c:
+            seen_c.add(fp.name)
+            c_files.append(fp)
+
+    for sym in sorted(used_syms):
+        fname = f"{sym}.c"
+        if fname in seen_c:
+            continue
+        hit = next(src_root.rglob(fname), None)
+        if hit and hit.is_file():
+            seen_c.add(fname)
+            c_files.append(hit)
+
+    if not c_files:
+        raise RuntimeError(f"在 {src_root} 下未找到可编译的 CMSIS-DSP 源文件。")
+
+    target_rel = out_rel.strip().replace("\\", "/") if out_rel.strip() else f"lib/{default_lib_name}"
+    out_lib = (proj / target_rel).resolve()
+    out_lib.parent.mkdir(parents=True, exist_ok=True)
+
+    dsp_inc = dsp_root / "Include"
+    dsp_priv = dsp_root / "PrivateInclude"
+    inc_flags = [f"-I{dsp_inc.as_posix()}", f"-I{core_inc.as_posix()}"]
+    if dsp_priv.is_dir():
+        inc_flags.append(f"-I{dsp_priv.as_posix()}")
+
+    with tempfile.TemporaryDirectory(prefix="cmsis_dsp_build_") as tmp:
+        tmp_dir = Path(tmp)
+        objs: list[str] = []
+        for cf in c_files:
+            obj = tmp_dir / f"{cf.stem}.o"
+            cmd = [
+                str(gcc_exe),
+                *arch_flags,
+                "-mthumb",
+                "-O2",
+                "-ffunction-sections",
+                "-fdata-sections",
+                *inc_flags,
+                "-c",
+                str(cf),
+                "-o",
+                str(obj),
+            ]
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(f"编译 {cf.name} 失败：{proc.stderr.strip() or proc.stdout.strip()}")
+            objs.append(str(obj))
+
+        if backup_mgr is not None:
+            backup_mgr.backup_file(out_lib, tag="cmsis_dsp_lib", description="生成/更新 CMSIS-DSP 静态库前备份")
+        if out_lib.exists():
+            out_lib.unlink()
+        ar_proc = subprocess.run(
+            [str(ar_exe), "rcs", str(out_lib), *objs],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        if ar_proc.returncode != 0:
+            raise RuntimeError(f"打包静态库失败：{ar_proc.stderr.strip()}")
+
+    cmake_linked = False
+    cmake_file = proj / "CMakeLists.txt"
+    if link_to_cmake and cmake_file.is_file():
+        link_token = f"${{CMAKE_CURRENT_SOURCE_DIR}}/{target_rel}"
+        txt = cmake_file.read_text(encoding="utf-8")
+        if target_rel not in txt and out_lib.name not in txt:
+            if backup_mgr is not None:
+                backup_mgr.backup_file(cmake_file, tag="cmake_link_dsp", description="链接 CMSIS-DSP 静态库前备份")
+            span = _find_cmake_call_span(txt, "target_link_libraries", require_private=False)
+            if span is not None:
+                _, _, close_idx = span
+                new_txt = txt[:close_idx].rstrip() + f"\n    {link_token}\n)" + txt[close_idx + 1 :]
+            else:
+                new_txt = txt.rstrip() + f"\n\ntarget_link_libraries(${{CMAKE_PROJECT_NAME}}\n    {link_token}\n)\n"
+            cmake_file.write_text(new_txt, encoding="utf-8")
+            cmake_linked = True
+
+    return {
+        "lib_path": str(out_lib),
+        "lib_rel": target_rel,
+        "size_bytes": out_lib.stat().st_size,
+        "compiled_sources": [c.name for c in c_files],
+        "dsp_version": dsp_root.name,
+        "cmake_linked": cmake_linked,
+    }
+
+
+# ----------------------------------------------------------------------
+# P1-4：一键试编 + clangd --check 零红线验收
+# ----------------------------------------------------------------------
+@dataclass
+class ProjectVerifyResult:
+    ok: bool
+    build_mode: str              # "cmake" | "ses" | "none"
+    build_ok: bool
+    build_rc: int
+    build_summary: str
+    build_output: str
+    clangd_ok: bool
+    clangd_checked_files: list[str] = field(default_factory=list)
+    clangd_error_count: int = 0
+    clangd_output: str = ""
+
+
+def verify_project_build_and_clangd(
+    project_dir: Path | str,
+    clangd_path: str = "",
+    sample_files: Optional[list[str]] = None,
+    emproject_path: str = "",
+    ses_embuild_path: str = "",
+    cmake_preset: str = "Debug",
+    extra_path_dirs: Optional[list[str]] = None,
+    timeout: float = 120.0,
+) -> ProjectVerifyResult:
+    """后台一键试编工程并执行 clangd --check 零红线验收（兼容 CMake 与 SES 工程）。"""
+    proj = Path(project_dir).resolve()
+    if not proj.is_dir():
+        return ProjectVerifyResult(
+            ok=False,
+            build_mode="none",
+            build_ok=False,
+            build_rc=-1,
+            build_summary=f"工程目录不存在：{proj}",
+            build_output="",
+            clangd_ok=False,
+        )
+
+    build_mode = "none"
+    build_cmd: list[str] = []
+    if emproject_path and Path(emproject_path).is_file():
+        build_mode = "ses"
+        embuild = ses_embuild_path or "emBuild.exe"
+        build_cmd = [embuild, "-config", cmake_preset or "Debug", Path(emproject_path).name]
+        proj = Path(emproject_path).resolve().parent
+    elif (proj / "CMakeLists.txt").is_file():
+        build_mode = "cmake"
+        if (proj / "CMakePresets.json").is_file():
+            build_cmd = ["cmake", "--build", "--preset", cmake_preset or "Debug"]
+        elif (proj / "build" / "Debug").is_dir():
+            build_cmd = ["cmake", "--build", "build/Debug"]
+        else:
+            build_cmd = ["cmake", "--build", "build"]
+
+    build_ok = False
+    build_rc = -1
+    build_out = ""
+    build_summary = "未检测到可执行的构建工程（缺少 CMakeLists.txt 或 .emProject）。"
+
+    if build_cmd:
+        run_env = os.environ.copy()
+        if extra_path_dirs:
+            valid_extra = [str(Path(d)) for d in extra_path_dirs if d and Path(d).is_dir()]
+            if valid_extra:
+                run_env["PATH"] = ";".join(valid_extra) + ";" + run_env.get("PATH", "")
+        try:
+            proc = subprocess.run(
+                build_cmd,
+                cwd=str(proj),
+                env=run_env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            build_rc = proc.returncode
+            build_out = "\n".join(x for x in (proc.stdout.strip(), proc.stderr.strip()) if x).strip()
+            build_ok = build_rc == 0
+            if build_ok:
+                build_summary = f"[{build_mode.upper()}] 编译通过（退出码 0）。"
+            else:
+                first_err = next((ln.strip() for ln in build_out.splitlines() if "error:" in ln.lower() or "failed" in ln.lower()), "")
+                build_summary = f"[{build_mode.upper()}] 编译失败（退出码 {build_rc}）{('：' + first_err) if first_err else ''}"
+        except subprocess.TimeoutExpired:
+            build_summary = f"[{build_mode.upper()}] 编译超时（>{timeout}s）。"
+        except OSError as exc:
+            build_summary = f"[{build_mode.upper()}] 启动编译器失败：{exc}"
+
+    # 挑选待检查的典型业务源码
+    targets: list[Path] = []
+    if sample_files:
+        for sf in sample_files:
+            cand = Path(sf) if Path(sf).is_absolute() else (proj / sf)
+            if cand.is_file():
+                targets.append(cand.resolve())
+    else:
+        preferred = [
+            "Core/Src/main.c",
+            "Src/main.c",
+            "app/core0/main.c",
+            "src/main.c",
+        ]
+        for rel in preferred:
+            if (proj / rel).is_file():
+                targets.append((proj / rel).resolve())
+                break
+        if not targets:
+            for c_file in sorted(proj.rglob("*.c")):
+                low_parts = {part.lower() for part in c_file.parts}
+                if low_parts & {"drivers", "middlewares", "build", ".git", "sdk_support", "output"}:
+                    continue
+                targets.append(c_file.resolve())
+                break
+
+    clangd_exe = clangd_path if (clangd_path and Path(clangd_path).is_file()) else "clangd"
+    clangd_ok = False
+    clangd_err_total = 0
+    clangd_logs: list[str] = []
+    checked_rels: list[str] = []
+
+    if targets:
+        all_passed = True
+        for tf in targets[:3]:
+            try:
+                rel_lbl = tf.relative_to(proj).as_posix()
+            except ValueError:
+                rel_lbl = tf.name
+            checked_rels.append(rel_lbl)
+            cmd = [
+                clangd_exe,
+                "--query-driver=**/*arm-none-eabi-gcc*,**/*gcc*",
+                f"--check={tf.as_posix()}",
+            ]
+            try:
+                cproc = subprocess.run(
+                    cmd,
+                    cwd=str(proj),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=45.0,
+                    creationflags=CREATE_NO_WINDOW,
+                )
+                raw = "\n".join(x for x in (cproc.stdout.strip(), cproc.stderr.strip()) if x).strip()
+                m = re.search(r"All checks completed,\s*(\d+)\s*errors?", raw)
+                if m:
+                    err_n = int(m.group(1))
+                    clangd_err_total += err_n
+                    clangd_logs.append(f"[{rel_lbl}] All checks completed, {err_n} errors")
+                    if err_n > 0:
+                        all_passed = False
+                        err_lines = [ln for ln in raw.splitlines() if ln.startswith("E[")][:5]
+                        clangd_logs.extend(err_lines)
+                else:
+                    all_passed = False
+                    clangd_logs.append(f"[{rel_lbl}] clangd 未返回标准完成行（退出码 {cproc.returncode}）")
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                all_passed = False
+                clangd_logs.append(f"[{rel_lbl}] clangd 执行失败：{exc}")
+        clangd_ok = all_passed and clangd_err_total == 0
+    else:
+        clangd_logs.append("未找到可抽检的 .c 源文件。")
+
+    return ProjectVerifyResult(
+        ok=build_ok and clangd_ok,
+        build_mode=build_mode,
+        build_ok=build_ok,
+        build_rc=build_rc,
+        build_summary=build_summary,
+        build_output=build_out,
+        clangd_ok=clangd_ok,
+        clangd_checked_files=checked_rels,
+        clangd_error_count=clangd_err_total,
+        clangd_output="\n".join(clangd_logs),
+    )
+
+
+# ----------------------------------------------------------------------
+# P1-6：共享库目录（如 robofusionlib）上下文一键切换
+# ----------------------------------------------------------------------
+def configure_shared_lib_clangd(
+    shared_lib_dir: Path | str,
+    compile_db_dir: Path | str,
+    arch: str = "arm",
+    backup_mgr: Optional[BackupManager] = None,
+) -> dict[str, str]:
+    """为 Monorepo 中的平级共享库目录写入极简 .clangd，一键切换参考哪块板子的编译数据库。"""
+    lib_dir = Path(shared_lib_dir).resolve()
+    db_dir = Path(compile_db_dir).resolve()
+    if not lib_dir.is_dir():
+        raise FileNotFoundError(f"共享库目录不存在：{lib_dir}")
+    if not db_dir.is_dir():
+        raise FileNotFoundError(f"目标编译数据库目录不存在：{db_dir}")
+
+    rel_db = os.path.relpath(db_dir, lib_dir).replace("\\", "/")
+    clangd_path = lib_dir / ".clangd"
+    if backup_mgr is not None:
+        backup_mgr.backup_file(clangd_path, tag="shared_lib_clangd", description=f"切换共享库 {lib_dir.name} .clangd 前备份")
+
+    if arch.lower().startswith("riscv"):
+        removes = ["-mcpu=*", "-mext-dsp", "-march=rv32gcxv5"]
+    else:
+        removes = ["-fcyclomatic-complexity", "-mthumb-interwork"]
+
+    lines = [
+        "CompileFlags:",
+        f"  CompilationDatabase: {rel_db}",
+        "  Remove:",
+        *[f"    - {flag}" for flag in removes],
+        "",
+    ]
+    clangd_path.write_text("\n".join(lines), encoding="utf-8")
+    return {
+        "clangd_path": str(clangd_path),
+        "compilation_database": rel_db,
+        "arch": arch,
+    }
+
+
+def read_shared_lib_clangd_target(shared_lib_dir: Path | str) -> str:
+    """只读读取共享库目录当前 .clangd 指向的 CompilationDatabase 路径。"""
+    p = Path(shared_lib_dir) / ".clangd"
+    if not p.is_file():
+        return ""
+    txt = p.read_text(encoding="utf-8", errors="ignore")
+    m = re.search(r"CompilationDatabase:\s*(.+)", txt)
+    return m.group(1).strip().strip('"').strip("'") if m else ""

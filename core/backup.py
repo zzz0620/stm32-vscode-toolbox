@@ -101,23 +101,23 @@ def strip_jsonc(text: str) -> str:
     return "".join(cleaned)
 
 
-def parse_jsonc(text: str) -> Any:
-    """容错解析 JSONC 文本。"""
+def parse_jsonc(text: str, default: Any = None) -> Any:
+    """容错解析 JSONC 文本；剥离注释后为空时返回 default（默认 {}）。"""
     stripped = strip_jsonc(text).strip()
     if not stripped:
-        return {}
+        return {} if default is None else default
     return json.loads(stripped)
 
 
 def read_jsonc_file(path: Path | str, default: Any = None) -> Any:
-    """读取并解析 JSONC 文件；文件不存在或为空时返回 default。"""
+    """读取并解析 JSONC 文件；文件不存在或为空/纯注释时返回 default。"""
     p = Path(path)
     if not p.exists():
         return {} if default is None else default
     raw = p.read_text(encoding="utf-8-sig")
     if not raw.strip():
         return {} if default is None else default
-    return parse_jsonc(raw)
+    return parse_jsonc(raw, default=default)
 
 
 def write_json_atomic(path: Path | str, data: Any, indent: int = 4) -> None:
@@ -160,6 +160,26 @@ class BackupManager:
         snap_id = f"{now.strftime('%Y%m%d_%H%M%S_%f')[:-3]}_{safe_tag}"
         return snap_id, ts
 
+    def _allocate_snapshot_dir(self, tag: str) -> tuple[str, str, Path]:
+        base_id, ts = self._make_snapshot_id(tag)
+        snap_id = base_id
+        snap_dir = self.backup_root / snap_id
+        seq = 1
+        while snap_dir.exists():
+            snap_id = f"{base_id}_{seq}"
+            snap_dir = self.backup_root / snap_id
+            seq += 1
+        snap_dir.mkdir(parents=True, exist_ok=False)
+        return snap_id, ts, snap_dir
+
+    def _safe_snapshot_dir(self, snapshot_id: str) -> Path:
+        if not snapshot_id or "/" in snapshot_id or "\\" in snapshot_id or ".." in snapshot_id:
+            raise ValueError(f"非法快照 ID：{snapshot_id}")
+        root_resolved = self.backup_root.resolve()
+        snap_dir = (root_resolved / snapshot_id).resolve()
+        snap_dir.relative_to(root_resolved)
+        return snap_dir
+
     def backup_file(
         self,
         target_path: Path | str,
@@ -168,9 +188,7 @@ class BackupManager:
     ) -> BackupSnapshot:
         """原样字节备份目标文件；若目标文件尚不存在则记录 existed=False。"""
         target = Path(target_path).resolve()
-        snap_id, ts = self._make_snapshot_id(tag)
-        snap_dir = self.backup_root / snap_id
-        snap_dir.mkdir(parents=True, exist_ok=True)
+        snap_id, ts, snap_dir = self._allocate_snapshot_dir(tag)
 
         existed = target.exists()
         payload_name = target.name if existed else ""
@@ -197,9 +215,7 @@ class BackupManager:
         description: str = "备份当前用户 User PATH",
     ) -> BackupSnapshot:
         """备份当前用户 User PATH 原始字符串。"""
-        snap_id, ts = self._make_snapshot_id(tag)
-        snap_dir = self.backup_root / snap_id
-        snap_dir.mkdir(parents=True, exist_ok=True)
+        snap_id, ts, snap_dir = self._allocate_snapshot_dir(tag)
 
         payload_name = "user_path.txt"
         (snap_dir / payload_name).write_text(current_user_path, encoding="utf-8")
@@ -237,7 +253,11 @@ class BackupManager:
         return snapshots
 
     def get_snapshot(self, snapshot_id: str) -> Optional[BackupSnapshot]:
-        meta_file = self.backup_root / snapshot_id / "meta.json"
+        try:
+            snap_dir = self._safe_snapshot_dir(snapshot_id)
+        except ValueError:
+            return None
+        meta_file = snap_dir / "meta.json"
         if not meta_file.exists():
             return None
         raw = json.loads(meta_file.read_text(encoding="utf-8"))
@@ -249,11 +269,10 @@ class BackupManager:
         user_path_writer: Optional[Callable[[str], None]] = None,
     ) -> str:
         """根据快照 ID 还原文件或 User PATH，返回结果说明。"""
+        snap_dir = self._safe_snapshot_dir(snapshot_id)
         snap = self.get_snapshot(snapshot_id)
         if snap is None:
             raise FileNotFoundError(f"未找到快照：{snapshot_id}")
-
-        snap_dir = self.backup_root / snapshot_id
         if snap.kind == "file":
             target = Path(snap.target)
             if not snap.existed:

@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from core.backup import BackupManager, read_jsonc_file, write_json_atomic
+from core.env_scanner import default_tools_root
 from core.extensions import RECOMMENDED_BUNDLE
 
 
@@ -27,6 +28,9 @@ class SettingsOptions:
     apply_smooth_ui: bool = True
     apply_bracket_color: bool = True
     apply_sticky_scroll: bool = True
+    apply_inlay_hints_on_hold: bool = True
+    apply_hide_cmake_launch_buttons: bool = True
+    apply_embedded_path_vars: bool = True
 
 
 @dataclass
@@ -35,13 +39,19 @@ class ToolchainPathHints:
     ninja_path: str = ""
     openocd_path: str = ""
     arm_gcc_bin_dir: str = ""
+    segger_embuild_path: str = ""
+    riscv_gdb_path: str = ""
+    default_svd_path: str = ""
+    svd_dir: str = ""
+    hpm_openocd_path: str = ""
+    hpm_openocd_scripts_dir: str = ""
 
 
 @dataclass
 class TeamPreset:
     schema_version: str = "1.0"
     preset_name: str = "STM32-Team-Standard"
-    tools_root: str = r"E:\Tools"
+    tools_root: str = field(default_factory=default_tools_root)
     proxy_enabled: bool = False
     proxy_url: str = ""
     probe_type: str = "cmsis-dap"  # "cmsis-dap" | "stlink"
@@ -66,12 +76,12 @@ def build_settings_patch(
     if options.apply_clangd:
         if paths.clangd_path:
             patch["clangd.path"] = _to_posix(paths.clangd_path)
+        # 不再写全局 --compile-commands-dir，统一由各工程目录 .clangd 内的 CompilationDatabase 自治（兼容多板 Monorepo）
         patch["clangd.arguments"] = [
             "--background-index",
             "--completion-style=detailed",
             "--header-insertion=never",
             "--query-driver=**/*arm-none-eabi-gcc*,**/*gcc*",
-            "--compile-commands-dir=${workspaceFolder}/build/Debug",
         ]
 
     if options.apply_cmake_ninja:
@@ -106,6 +116,31 @@ def build_settings_patch(
 
     if options.apply_sticky_scroll:
         patch["editor.stickyScroll.enabled"] = True
+
+    if options.apply_inlay_hints_on_hold:
+        patch["editor.inlayHints.enabled"] = "offUnlessPressed"
+
+    if options.apply_hide_cmake_launch_buttons:
+        patch["cmake.statusbar.advanced"] = {
+            "debug": {"visibility": "hidden"},
+            "launch": {"visibility": "hidden"},
+        }
+
+    if options.apply_embedded_path_vars:
+        if paths.segger_embuild_path:
+            patch["embedded.seggerEmBuildPath"] = _to_posix(paths.segger_embuild_path)
+        if paths.riscv_gdb_path:
+            patch["embedded.riscvGdbPath"] = _to_posix(paths.riscv_gdb_path)
+        if paths.default_svd_path:
+            patch["embedded.defaultSvdPath"] = _to_posix(paths.default_svd_path)
+        if paths.svd_dir:
+            patch["embedded.svdDir"] = _to_posix(paths.svd_dir)
+        elif paths.default_svd_path:
+            patch["embedded.svdDir"] = _to_posix(str(Path(paths.default_svd_path).parent))
+        if paths.hpm_openocd_path:
+            patch["embedded.hpmOpenocdPath"] = _to_posix(paths.hpm_openocd_path)
+        if paths.hpm_openocd_scripts_dir:
+            patch["embedded.hpmOpenocdScriptsDir"] = _to_posix(paths.hpm_openocd_scripts_dir)
 
     return patch
 
@@ -152,6 +187,21 @@ SETTINGS_OPTION_META: list[tuple[str, str, str]] = [
         "开启函数粘性吸顶栏 (editor.stickyScroll)",
         "效果：浏览长函数或中断回调时，编辑器顶部始终固定显示当前所在函数签名",
     ),
+    (
+        "apply_inlay_hints_on_hold",
+        "灰色形参提示默认隐藏，按住 Ctrl+Alt 显示 (inlayHints)",
+        "效果：平时隐藏 clangd 灰底形参名保持代码整洁，需要核对多参数顺序时按住 Ctrl+Alt 瞬间浮现",
+    ),
+    (
+        "apply_hide_cmake_launch_buttons",
+        "隐藏 CMake 底栏运行(▶)/调试按钮，防误执行 .elf",
+        "效果：避免误点 CMake 状态栏的本机运行按钮导致 PowerShell 尝试直接执行交叉编译的 .elf 固件",
+    ),
+    (
+        "apply_embedded_path_vars",
+        "写入本机工具路径变量 (embedded.*)，支持团队零硬编码共享",
+        "效果：仓库 .vscode/ 只写 ${config:embedded.*} 占位符，每人盘符存在自己电脑全局配置里，队友拉代码直接用",
+    ),
 ]
 
 
@@ -177,6 +227,9 @@ def inspect_settings_status(
         apply_smooth_ui=False,
         apply_bracket_color=False,
         apply_sticky_scroll=False,
+        apply_inlay_hints_on_hold=False,
+        apply_hide_cmake_launch_buttons=False,
+        apply_embedded_path_vars=False,
     )
     for field_name, _, _ in SETTINGS_OPTION_META:
         single_opt = SettingsOptions(**{**asdict(all_false), field_name: True})

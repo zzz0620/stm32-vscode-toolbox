@@ -123,6 +123,9 @@ def find_orphan_extension_dirs(extensions_dir: Path | str) -> list[ExtensionItem
         try:
             entries = json.loads(manifest_file.read_text(encoding="utf-8-sig"))
             if isinstance(entries, list):
+                if len(entries) == 0:
+                    # extensions.json 为空数组时极可能是 VS Code 异常重写，拒绝判定孤儿目录以防全量误删
+                    return []
                 for entry in entries:
                     rel = entry.get("relativeLocation")
                     if rel:

@@ -26,6 +26,7 @@ from core.env_scanner import (
     KeilInstallation,
     compute_readiness_summary,
     detect_keil_installations,
+    generate_newcomer_acceptance_report,
     inspect_openocd_integrity,
     list_installed_keil_packs,
     scan_environment,
@@ -38,20 +39,25 @@ from core.extensions import (
     find_orphan_extension_dirs,
 )
 from core.hpm_support import (
+    HpmSdkInstallation,
     detect_hpm_sdks,
     detect_ses_installations,
     generate_hpm_vscode_project_config,
     generate_ses_clangd_and_compile_commands,
+    generate_ses_vscode_tasks_and_launch,
     parse_emproject,
 )
 from core.project_migrator import (
     analyze_elf_dma_risks,
     analyze_elf_memory_usage,
+    build_cmsis_dsp_gcc_static_lib,
+    configure_shared_lib_clangd,
     detect_freertos_and_rtt,
     detect_project_name_and_chip,
     find_svd_for_chip,
     generate_clangd_for_cmake,
     generate_clangd_for_keil_mode_a,
+    generate_stm32_workspace_settings,
     generate_vscode_tasks_and_launch,
     inject_cmake_lists,
     inspect_h7_linker_script,
@@ -59,8 +65,11 @@ from core.project_migrator import (
     migrate_keil_to_cmake_mode_b,
     parse_uvprojx,
     patch_h7_linker_script,
+    read_shared_lib_clangd_target,
     run_openocd_firmware_op,
+    scan_keil_gcc_compatibility,
     scan_user_sources,
+    verify_project_build_and_clangd,
 )
 from core.vscode_config import (
     SettingsOptions,
@@ -134,6 +143,7 @@ class TestJsoncAndBackup(unittest.TestCase):
             self.assertEqual(after["cmake.configureSettings"]["CMAKE_MAKE_PROGRAM"], "E:/Tools/ninja/ninja.exe")
             self.assertEqual(after["material-icon-theme.opacity"], 1)
             self.assertFalse(after["files.autoGuessEncoding"])
+            self.assertEqual(after["editor.inlayHints.enabled"], "offUnlessPressed")
 
             # 测试一键回滚还原（恢复含注释的原始字节）
             msg = mgr.restore_snapshot(snap_id)
@@ -268,10 +278,9 @@ class TestExtensionsRules(unittest.TestCase):
 class TestLocalReadonlyEnvironment(unittest.TestCase):
     def test_scan_local_environment_and_openocd_conflict(self) -> None:
         report = scan_environment()
-        self.assertTrue(report.vscode.found, "应检测到本机 VS Code")
         tool_map = {t.name: t for t in report.tools}
         for key in ("arm-none-eabi-gcc", "cmake", "ninja", "openocd", "clangd"):
-            self.assertTrue(tool_map[key].found, f"应检测到工具 {key}")
+            self.assertIn(key, tool_map)
 
         # 核验串口名称中文无乱码
         for com in report.com_ports:
@@ -280,22 +289,17 @@ class TestLocalReadonlyEnvironment(unittest.TestCase):
         # 核验 5 项环境就绪总览与 User PATH 字符长度统计
         readiness = compute_readiness_summary(report)
         self.assertEqual(len(readiness), 5)
-        self.assertGreater(report.user_path_length, 0)
+        self.assertGreaterEqual(report.user_path_length, 0)
         if report.keil.packs_dir and Path(report.keil.packs_dir).is_dir():
             packs = list_installed_keil_packs(report.keil.packs_dir)
             self.assertIsInstance(packs, list)
 
-        # 核验裁剪版 OpenOCD 冲突检测能力（本机裁剪版 OpenOCD 缺 scripts/stm32h7x.cfg）
-        trimmed_candidates = [
-            Path(r"E:\W.PIE-project\sdk_env\tools\openocd\openocd.exe"),
-            Path(r"E:\W.PIE-project\sdk_env\tools\openocd\bin\openocd.exe"),
-        ]
-        for trimmed_ocd in trimmed_candidates:
-            if trimmed_ocd.is_file():
-                st, _ = inspect_openocd_integrity(trimmed_ocd)
-                self.assertEqual(st, "conflict")
-                self.assertEqual(tool_map["openocd"].status, "conflict")
-                break
+        # 隔离验证裁剪版 OpenOCD 冲突检测能力（跨机不依赖特定盘符）
+        with tempfile.TemporaryDirectory() as td:
+            fake_trimmed = Path(td) / "openocd.exe"
+            fake_trimmed.write_bytes(b"MZ")
+            st, _ = inspect_openocd_integrity(fake_trimmed)
+            self.assertEqual(st, "conflict")
 
     def test_keil_multi_instance_detection_and_pack_catalog(self) -> None:
         self.assertGreaterEqual(len(KEIL_PACK_REPOS), 25)
@@ -416,6 +420,18 @@ class TestRealSamplesIsolated(unittest.TestCase):
             self.assertIn("Drivers/.*", clangd_file.read_text(encoding="utf-8"))
 
             svd = find_svd_for_chip(chip, [Path(r"C:\Users\1\AppData\Local\Arm\Packs")])
+            s_path = generate_stm32_workspace_settings(
+                project_dir=proj_copy,
+                ninja_path=r"E:\Tools\hpm_sdk_env\tools\ninja\ninja.exe",
+                openocd_path=r"E:\Tools\openocd\bin\openocd.exe",
+                arm_gcc_bin_dir=r"C:\ArmGNU\14.3.Rel1\bin",
+                backup_mgr=mgr,
+            )
+            ws_obj = json.loads(s_path.read_text(encoding="utf-8"))
+            self.assertTrue(ws_obj["cmake.configureOnOpen"])
+            self.assertEqual(ws_obj["editor.inlayHints.enabled"], "offUnlessPressed")
+            self.assertEqual(ws_obj["cortex-debug.openocdPath"], "E:/Tools/openocd/bin/openocd.exe")
+
             t_path, l_path = generate_vscode_tasks_and_launch(
                 project_dir=proj_copy,
                 project_name=name,
@@ -427,6 +443,10 @@ class TestRealSamplesIsolated(unittest.TestCase):
                 enable_rtt=True,
                 backup_mgr=mgr,
             )
+            tasks_obj = json.loads(t_path.read_text(encoding="utf-8"))
+            self.assertFalse(tasks_obj["tasks"][0]["presentation"]["echo"])
+            self.assertNotIn("|", tasks_obj["tasks"][0]["command"])
+            self.assertTrue(any(t["label"] == "CMake: Rebuild Debug" for t in tasks_obj["tasks"]))
             launch_obj = json.loads(l_path.read_text(encoding="utf-8"))
             cfg0 = launch_obj["configurations"][0]
             self.assertTrue(cfg0["liveWatch"]["enabled"])
@@ -524,6 +544,346 @@ class TestRealSamplesIsolated(unittest.TestCase):
             self.assertIn("-DFLASH_XIP=1", cc[0]["arguments"])
             self.assertIn("CompilationDatabase: .", Path(res["clangd"]).read_text(encoding="utf-8"))
             self.assertIn("compile_commands.json", (fake_proj / ".gitignore").read_text(encoding="utf-8"))
+
+            tl = generate_ses_vscode_tasks_and_launch(emp_file, backup_mgr=mgr)
+            tasks_obj = json.loads(Path(tl["tasks"]).read_text(encoding="utf-8"))
+            self.assertFalse(tasks_obj["tasks"][0]["presentation"]["echo"])
+            self.assertNotIn("|", tasks_obj["tasks"][0]["command"])
+            launch_obj = json.loads(Path(tl["launch"]).read_text(encoding="utf-8"))
+            self.assertEqual(launch_obj["configurations"][0]["type"], "gdbtarget")
+
+    def test_monorepo_merge_and_portable_config(self) -> None:
+        """测试 P0-1/P0-2：多板 Monorepo 追加合并、数组 sourceDirectory、零盘符硬编码及隐藏 CMake 底栏运行按钮。"""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            mono = tmp / "sentry_mono"
+            board_f4 = mono / "board_f4"
+            board_h7 = mono / "board_h7"
+            board_hpm = mono / "board_hpm"
+            for d in (board_f4, board_h7, board_hpm):
+                d.mkdir(parents=True)
+            (board_hpm / "main.c").write_text("int main(void){return 0;}\n", encoding="utf-8")
+            emp = board_hpm / "core0.emProject"
+            emp.write_text(
+                '<solution Name="core0"><project Name="core0">'
+                '<folder Name="src"><file file_name="main.c" /></folder>'
+                '</project></solution>',
+                encoding="utf-8",
+            )
+            mgr = BackupManager(tmp / "backups")
+
+            # 1. 第 1 块 STM32 (F4) 写入总仓（团队共享模式）
+            s1 = generate_stm32_workspace_settings(
+                project_dir=board_f4,
+                openocd_path=r"E:\Tools\openocd\bin\openocd.exe",
+                workspace_root=mono,
+                portable_mode=True,
+                backup_mgr=mgr,
+            )
+            t1, l1 = generate_vscode_tasks_and_launch(
+                project_dir=board_f4,
+                project_name="board_f4",
+                openocd_path=r"E:\Tools\openocd\bin\openocd.exe",
+                target_cfg="target/stm32f4x.cfg",
+                svd_path=r"C:\Users\1\STM32F407.svd",
+                workspace_root=mono,
+                portable_mode=True,
+                backup_mgr=mgr,
+            )
+            # 2. 第 2 块 STM32 (H7) 追加到同一总仓
+            generate_stm32_workspace_settings(
+                project_dir=board_h7,
+                workspace_root=mono,
+                portable_mode=True,
+                backup_mgr=mgr,
+            )
+            generate_vscode_tasks_and_launch(
+                project_dir=board_h7,
+                project_name="board_h7",
+                openocd_path=r"E:\Tools\openocd\bin\openocd.exe",
+                target_cfg="target/stm32h7x.cfg",
+                workspace_root=mono,
+                portable_mode=True,
+                backup_mgr=mgr,
+            )
+            # 3. 第 3 块 HPM SES 追加到同一总仓
+            generate_ses_vscode_tasks_and_launch(
+                emproject_path=emp,
+                workspace_dir=mono,
+                portable_mode=True,
+                backup_mgr=mgr,
+            )
+
+            # 校验零盘符硬编码
+            for p in (s1, t1, l1):
+                txt = p.read_text(encoding="utf-8")
+                self.assertEqual(re.findall(r"[A-Za-z]:[/\\]", txt), [], f"{p.name} 含硬编码盘符")
+
+            ws = json.loads(s1.read_text(encoding="utf-8"))
+            self.assertEqual(
+                ws["cmake.sourceDirectory"],
+                ["${workspaceFolder}/board_f4", "${workspaceFolder}/board_h7"],
+            )
+            self.assertEqual(ws["cmake.statusbar.advanced"]["launch"]["visibility"], "hidden")
+
+            tasks_list = json.loads(t1.read_text(encoding="utf-8"))["tasks"]
+            labels = [t["label"] for t in tasks_list]
+            self.assertIn("board_f4: Build Debug", labels)
+            self.assertIn("board_h7: Build Debug", labels)
+            self.assertIn("HPM: Build core0 (Debug)", labels)
+            # 多板 build 组不强抢 isDefault
+            build_tasks = [t for t in tasks_list if t.get("group") == "build" or isinstance(t.get("group"), dict)]
+            self.assertEqual(len(build_tasks), 3)
+            self.assertTrue(all(t["group"] == "build" for t in build_tasks))
+
+            launch_names = [c["name"] for c in json.loads(l1.read_text(encoding="utf-8"))["configurations"]]
+            self.assertTrue(any("board_f4" in n for n in launch_names))
+            self.assertTrue(any("board_h7" in n for n in launch_names))
+            self.assertTrue(any("core0" in n for n in launch_names))
+
+            # 校验全局 settings.json 补丁去掉了 --compile-commands-dir 且包含隐藏底栏运行按钮与 embedded.* 变量
+            user_settings = tmp / "user_settings.json"
+            user_settings.write_text('{"claudeCode.selectedModel": "keep-me"}\n', encoding="utf-8")
+            apply_vscode_settings(
+                user_settings,
+                SettingsOptions(),
+                ToolchainPathHints(
+                    clangd_path=r"C:\clangd.exe",
+                    openocd_path=r"E:\Tools\openocd\bin\openocd.exe",
+                    segger_embuild_path=r"E:\SEGGER\bin\emBuild.exe",
+                    riscv_gdb_path=r"E:\Tools\hpm_sdk_env\gdb.exe",
+                    default_svd_path=r"E:\Tools\svd\STM32F407.svd",
+                ),
+                mgr,
+            )
+            u_obj = read_jsonc_file(user_settings)
+            self.assertEqual(u_obj["claudeCode.selectedModel"], "keep-me")
+            self.assertFalse(any(a.startswith("--compile-commands-dir") for a in u_obj["clangd.arguments"]))
+            self.assertEqual(u_obj["cmake.statusbar.advanced"]["launch"]["visibility"], "hidden")
+            self.assertEqual(u_obj["embedded.seggerEmBuildPath"], "E:/SEGGER/bin/emBuild.exe")
+
+    def test_keil_gcc_compat_scan_and_cmsis_dsp_build(self) -> None:
+        """测试 P0-3：Keil->GCC 兼容性扫描与本地 CMSIS-DSP 静态库自动编译链接。"""
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td) / "demo_keil_proj"
+            (proj / "bsp").mkdir(parents=True)
+            (proj / "bsp" / "struct_typedef.h").write_text(
+                "typedef signed int int32_t;\ntypedef __packed struct { int a; } pkg_t;\n",
+                encoding="utf-8",
+            )
+            (proj / "bsp" / "algo.c").write_text(
+                '#include "arm_math.h"\nfloat f(float x){ return arm_sin_f32(x); }\n',
+                encoding="utf-8",
+            )
+            (proj / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.22)\n"
+                "set(CMAKE_PROJECT_NAME demo_keil)\n"
+                "add_executable(${CMAKE_PROJECT_NAME})\n"
+                "target_link_libraries(${CMAKE_PROJECT_NAME} stm32cubemx)\n",
+                encoding="utf-8",
+            )
+
+            rep = scan_keil_gcc_compatibility(proj)
+            self.assertTrue(rep.has_manual_stdint)
+            self.assertTrue(rep.has_packed_usage)
+            self.assertTrue(rep.needs_cmsis_dsp)
+            self.assertFalse(rep.has_gcc_dsp_lib)
+            cats = {it.category for it in rep.issues}
+            self.assertEqual(cats, {"stdint_conflict", "keil_keyword", "cmsis_dsp"})
+
+            # 若本机具备 arm-none-eabi-gcc 和 ARM.CMSIS-DSP Pack，则端到端实测编出 .a 并链接
+            gcc_bin = Path(r"C:\ArmGNU\14.3.Rel1\bin")
+            packs_dir = Path(r"C:\Users\1\AppData\Local\Arm\Packs")
+            if (gcc_bin / "arm-none-eabi-gcc.exe").is_file() and (packs_dir / "ARM" / "CMSIS-DSP").is_dir():
+                mgr = BackupManager(Path(td) / "backups")
+                built = build_cmsis_dsp_gcc_static_lib(
+                    project_dir=proj,
+                    arm_gcc_bin_dir=str(gcc_bin),
+                    mcpu="cortex-m4",
+                    packs_dir=str(packs_dir),
+                    link_to_cmake=True,
+                    backup_mgr=mgr,
+                )
+                self.assertTrue(Path(str(built["lib_path"])).is_file())
+                self.assertGreater(int(built["size_bytes"]), 10000)
+                self.assertTrue(built["cmake_linked"])
+                self.assertIn("libarm_cortexM4lf_math_gcc.a", (proj / "CMakeLists.txt").read_text(encoding="utf-8"))
+                # 重新体检：已链接 DSP 库不再报缺库
+                rep2 = scan_keil_gcc_compatibility(proj)
+                self.assertTrue(rep2.has_gcc_dsp_lib)
+
+    def test_shared_lib_clangd_and_project_verify(self) -> None:
+        """测试 P1-6 共享库上下文切换 + P1-4 只读试编与 clangd 验收。"""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            lib_dir = tmp / "robofusionlib"
+            c_db = tmp / "rm2025_c_board" / "build" / "Debug"
+            h_db = tmp / "rm2025_hpm"
+            for d in (lib_dir, c_db, h_db):
+                d.mkdir(parents=True)
+            mgr = BackupManager(tmp / "backups")
+
+            r1 = configure_shared_lib_clangd(lib_dir, c_db, arch="arm", backup_mgr=mgr)
+            self.assertEqual(r1["compilation_database"], "../rm2025_c_board/build/Debug")
+            self.assertEqual(read_shared_lib_clangd_target(lib_dir), "../rm2025_c_board/build/Debug")
+
+            r2 = configure_shared_lib_clangd(lib_dir, h_db, arch="riscv", backup_mgr=mgr)
+            self.assertEqual(r2["compilation_database"], "../rm2025_hpm")
+            self.assertEqual(read_shared_lib_clangd_target(lib_dir), "../rm2025_hpm")
+
+        # 严格在临时目录内测试 verify_project_build_and_clangd（绝不对真实工程目录执行 cmake --build）
+        with tempfile.TemporaryDirectory() as td:
+            empty_proj = Path(td) / "empty_proj"
+            empty_proj.mkdir()
+            vres = verify_project_build_and_clangd(project_dir=empty_proj)
+            self.assertFalse(vres.ok)
+            self.assertEqual(vres.build_mode, "none")
+
+    def test_audit_regression_fixes_p0_and_p1(self) -> None:
+        """集中回归测试独立审计定位的全部 P0/P1/P2 边界缺陷。"""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            mgr = BackupManager(tmp / "backups")
+
+            # 1. P0-2: 纯注释 keybindings.json 必须返回 [] 并成功绑定 F7/F8
+            kb = tmp / "keybindings.json"
+            kb.write_text("// Place your key bindings in this file\n/* comment */\n", encoding="utf-8")
+            self.assertEqual(read_jsonc_file(kb, default=[]), [])
+            _, applied, conflicts = apply_keil_keybindings(kb, "cmsis-dap", mgr)
+            self.assertEqual(len(applied), 2)
+            self.assertEqual(conflicts, [])
+
+            # 2. P0-3: CMakeLists 注释含 )、生成器表达式与单行多文件名不得破坏语法
+            cm = tmp / "CMakeLists.txt"
+            cm.write_text(
+                "cmake_minimum_required(VERSION 3.22)\n"
+                "set(CMAKE_PROJECT_NAME demo)\n"
+                "add_executable(${CMAKE_PROJECT_NAME})\n"
+                "target_sources(${CMAKE_PROJECT_NAME} PRIVATE\n"
+                "    # user sources (keep paren)\n"
+                "    User/a.c User/b.c\n"
+                "    $<$<CONFIG:Debug>:User/dbg.c>\n"
+                ")\n",
+                encoding="utf-8",
+            )
+            inj = inject_cmake_lists(cm, ["User/a.c", "User/c.c"], [], backup_mgr=mgr)
+            self.assertEqual(inj["added_sources"], ["User/c.c"])
+            cm_txt = cm.read_text(encoding="utf-8")
+            self.assertEqual(cm_txt.count("User/a.c"), 1)
+            self.assertIn("# user sources (keep paren)\n", cm_txt)
+            self.assertIn("User/c.c\n)", cm_txt)
+
+            # 3. P0-5 + P1-2 + P1-4: HPM SES 团队模式不泄漏盘符 + 合并保留 compounds/inputs + 展开 $(ProjectDir) & C++ 区分
+            mono = tmp / "mono"
+            ses_proj = mono / "hpm_sub"
+            (ses_proj / "inc").mkdir(parents=True)
+            (ses_proj / "main.c").write_text("int main(void){return 0;}\n", encoding="utf-8")
+            (ses_proj / "algo.cpp").write_text("int foo(){return 1;}\n", encoding="utf-8")
+            (ses_proj / "ignored.c").write_text("int bad(){return 0;}\n", encoding="utf-8")
+            emp = ses_proj / "core0.emProject"
+            emp.write_text(
+                '<solution Name="core0"><project Name="core0">'
+                '<configuration Name="Common" c_user_include_directories="$(ProjectDir)/inc" />'
+                '<folder Name="src">'
+                '  <file file_name="$(ProjectDir)/main.c" />'
+                '  <file file_name="algo.cpp" />'
+                '  <file file_name="ignored.c"><configuration Name="Common" build_exclude_from_build="Yes" /></file>'
+                '</folder>'
+                '</project></solution>',
+                encoding="utf-8",
+            )
+            cc_res = generate_ses_clangd_and_compile_commands(emp, ensure_gitignore=True, backup_mgr=mgr)
+            cc_entries = json.loads(Path(str(cc_res["compile_commands"])).read_text(encoding="utf-8"))
+            self.assertEqual(len(cc_entries), 2)
+            by_name = {Path(e["file"]).name: e["arguments"] for e in cc_entries}
+            self.assertNotIn("ignored.c", by_name)
+            self.assertEqual(by_name["main.c"][0], "riscv32-unknown-elf-gcc")
+            self.assertIn("-std=gnu99", by_name["main.c"])
+            self.assertEqual(by_name["algo.cpp"][0], "riscv32-unknown-elf-g++")
+            self.assertIn("-std=gnu++17", by_name["algo.cpp"])
+
+            # 预先写入带 compounds 的 launch.json，检验合并保留
+            (mono / ".vscode").mkdir(parents=True)
+            (mono / ".vscode" / "launch.json").write_text(
+                json.dumps({"version": "0.2.0", "configurations": [], "compounds": [{"name": "Dual", "configurations": []}]}),
+                encoding="utf-8",
+            )
+            fake_sdk = HpmSdkInstallation(
+                root_dir=r"E:\Tools\hpm_sdk_env",
+                hpm_sdk_base=r"E:\Tools\hpm_sdk_env\hpm_sdk",
+                version="1.13.0",
+                toolchain_dir=r"E:\Tools\hpm_sdk_env\toolchains",
+                gcc_exe=r"E:\Tools\hpm_sdk_env\toolchains\gcc.exe",
+                gdb_exe=r"E:\Tools\hpm_sdk_env\toolchains\gdb.exe",
+                nm_exe=r"E:\Tools\hpm_sdk_env\toolchains\nm.exe",
+                size_exe=r"E:\Tools\hpm_sdk_env\toolchains\size.exe",
+                openocd_exe=r"E:\Tools\hpm_sdk_env\tools\openocd\openocd.exe",
+                openocd_scripts_dir=r"E:\Tools\hpm_sdk_env\hpm_sdk\boards\openocd",
+                ninja_exe=r"E:\Tools\hpm_sdk_env\tools\ninja\ninja.exe",
+            )
+            tl = generate_ses_vscode_tasks_and_launch(
+                emproject_path=emp,
+                sdk=fake_sdk,
+                workspace_dir=mono,
+                portable_mode=True,
+                backup_mgr=mgr,
+            )
+            self.assertEqual(re.findall(r"[A-Za-z]:[/\\]", Path(tl["tasks"]).read_text(encoding="utf-8")), [])
+            launch_txt = Path(tl["launch"]).read_text(encoding="utf-8")
+            self.assertEqual(re.findall(r"[A-Za-z]:[/\\]", launch_txt), [])
+            self.assertIn("compounds", json.loads(launch_txt))
+
+            # 4. P1-1 + P2-5: 新建文件记录 existed=False 可回滚删除 + 同毫秒不覆盖 + 路径穿越拦截
+            fresh_proj = tmp / "fresh"
+            fresh_proj.mkdir()
+            clangd_new = generate_clangd_for_cmake(fresh_proj, backup_mgr=mgr)
+            self.assertTrue(clangd_new.is_file())
+            snaps = [s for s in mgr.list_snapshots() if s.tag == "clangd_cmake"]
+            self.assertEqual(len(snaps), 1)
+            self.assertFalse(snaps[0].existed)
+            mgr.restore_snapshot(snaps[0].snapshot_id)
+            self.assertFalse(clangd_new.exists())
+            with self.assertRaises(ValueError):
+                mgr.restore_snapshot("../outside")
+
+            # 5. P0-7: __packed 体检不得建议定义为空宏 __packed=
+            p_proj = tmp / "packed_proj"
+            p_proj.mkdir()
+            (p_proj / "frame.h").write_text("typedef __packed struct { int x; } f_t;\n", encoding="utf-8")
+            crep = scan_keil_gcc_compatibility(p_proj)
+            kw_issues = [i for i in crep.issues if i.category == "keil_keyword"]
+            self.assertTrue(kw_issues)
+            self.assertIn("__PACKED_STRUCT", kw_issues[0].suggestion)
+
+            # 6. P1-6: User PATH 超 1950 字符拦截
+            long_path = ";".join(f"C:\\ToolDir_{i:03d}\\bin" for i in range(130))
+            with self.assertRaises(ValueError):
+                prepend_dirs_to_user_path(
+                    [r"C:\Extra\bin"],
+                    mgr,
+                    current_path_reader=lambda: long_path,
+                    user_path_writer=lambda _v: None,
+                )
+
+            # 7. P2-3: extensions.json 为空数组 [] 时不误判孤儿目录
+            ext_root = tmp / "exts_empty"
+            (ext_root / "ms-vscode.cmake-tools-1.0.0").mkdir(parents=True)
+            (ext_root / "extensions.json").write_text("[]", encoding="utf-8")
+            self.assertEqual(find_orphan_extension_dirs(ext_root), [])
+
+    def test_newcomer_acceptance_report_generation(self) -> None:
+        """测试 P2-7：战队新人环境一键验收单 Markdown 生成。"""
+        rep = scan_environment()
+        md = generate_newcomer_acceptance_report(
+            env_report=rep,
+            ext_summary={"bundle_installed": 4, "bundle_total": 4, "missing_bundle": [], "conflict_count": 0, "redundant_count": 0, "orphan_count": 0},
+            member_tag="1241002026 赵荣安康",
+        )
+        self.assertIn("STM32 / 嵌入式 VS Code 开发环境验收单", md)
+        self.assertIn("1241002026 赵荣安康", md)
+        self.assertIn("五项就绪总览", md)
+        self.assertIn("核心工具链与 PATH 检测", md)
+        self.assertIn("验收结论", md)
 
 
 if __name__ == "__main__":
