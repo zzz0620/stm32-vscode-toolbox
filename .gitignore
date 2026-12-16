@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# PyInstaller build outputs
+build/
+dist/
+*.spec
+
+# Runtime local data / backups / logs / downloaded artifacts
+backups/
+logs/
+*.log
+downloads/
+tools/
+svd/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
