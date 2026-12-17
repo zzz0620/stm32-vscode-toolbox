@@ -4,16 +4,25 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtWidgets import QComboBox, QFileDialog, QGridLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout
+import os
+import subprocess
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtWidgets import QCheckBox, QComboBox, QFileDialog, QGridLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout
 
 from core.hpm_board import (
     BUILD_TYPE_DESC,
     HpmBoard,
+    HpmSample,
     available_build_types,
+    create_hpm_project,
     default_build_type,
     list_hpm_boards,
+    list_hpm_samples,
     load_build_type_rules,
+    validate_project_name,
 )
+from core.proc import CREATE_NO_WINDOW
 from core.hpm_support import (
     HPM_PROBES,
     HpmSdkInstallation,
@@ -106,6 +115,46 @@ class HpmTab(BasePage):
         self.btn_gen.clicked.connect(self._apply_hpm)
         layout.addWidget(button_row(self.btn_gen))
         layout.addWidget(hint_label("RISC-V 芯片不使用 cortex-debug：请在 VS Code 安装 eclipse-cdt.cdt-gdb-vscode，按 F5 即可通过生成的 launch.json 调试。"))
+
+        # ---------------- 新建工程（替代官方 start_gui 的 Generate） ----------------
+        newbox = group("新建 HPM 工程（从 SDK 例程或空白模板创建，并直接生成 VS Code 配置）")
+        ng = QGridLayout(newbox)
+        ng.addWidget(
+            hint_label("使用上方选择的 sdk_env、板卡、编译类型和下载器。例程列表按板卡 yaml 的 feature 与例程 app.yaml 的 dependency 筛选，规则与官方 start_gui 相同。"),
+            0, 0, 1, 3,
+        )
+        self.cb_sample = QComboBox()
+        self.cb_sample.setEditable(True)
+        self.cb_sample.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.cb_sample.completer().setFilterMode(Qt.MatchFlag.MatchContains)
+        self.cb_sample.completer().setCompletionMode(self.cb_sample.completer().CompletionMode.PopupCompletion)
+        self.cb_sample.currentIndexChanged.connect(self._on_sample_changed)
+        self.chk_all_samples = QCheckBox("显示该板卡不支持的例程")
+        self.chk_all_samples.toggled.connect(lambda _v: self._fill_samples())
+        self.lbl_sample = hint_label("")
+        self.ed_new_name = QLineEdit()
+        self.ed_new_name.setPlaceholderText("工程文件夹名（字母 / 数字 / 下划线 / 短横线）")
+        self.ed_new_parent = QLineEdit()
+        self.ed_new_parent.setPlaceholderText("新工程放在哪个文件夹下（路径越短越好，hpm_sdk 对长路径敏感）")
+        btn_parent = QPushButton("选择位置...")
+        btn_parent.clicked.connect(lambda: self._pick_dir(self.ed_new_parent, "选择新工程所在的文件夹"))
+        ng.addWidget(QLabel("例程："), 1, 0)
+        ng.addWidget(self.cb_sample, 1, 1)
+        ng.addWidget(self.chk_all_samples, 1, 2)
+        ng.addWidget(self.lbl_sample, 2, 1, 1, 2)
+        ng.addWidget(QLabel("工程名："), 3, 0)
+        ng.addWidget(self.ed_new_name, 3, 1, 1, 2)
+        ng.addWidget(QLabel("存放位置："), 4, 0)
+        ng.addWidget(self.ed_new_parent, 4, 1)
+        ng.addWidget(btn_parent, 4, 2)
+        self.btn_new = QPushButton("新建工程并生成 VS Code 配置")
+        self.btn_new.setObjectName("PrimaryBtn")
+        self.btn_new.clicked.connect(self._create_project)
+        ng.addWidget(button_row(self.btn_new), 5, 0, 1, 3)
+        ng.setColumnStretch(1, 1)
+        layout.addWidget(newbox)
+        self._samples: list[HpmSample] = []
+        self._samples_key = ""
 
         ses = group("老 SES (.emProject) 零红线接管（方案 1：本机 compile_commands.json + 极简 .clangd）")
         sg = QGridLayout(ses)
@@ -234,6 +283,74 @@ class HpmTab(BasePage):
             ram = f"外部 RAM：{b.on_board_ram.upper()}" if b.on_board_ram else "无外部 RAM"
             self.lbl_board.setText(f"SoC {b.soc} | {ram} | OpenOCD：soc/{b.openocd_soc}.cfg + probes/{b.openocd_probe}.cfg")
         self._refresh_build_types()
+        self._load_samples()
+
+    # ------------------------------------------------------------------
+    # 例程列表（扫描 400+ 个 app.yaml 约 1~2 秒，放到后台）
+    def _load_samples(self) -> None:
+        if not hasattr(self, "cb_sample"):
+            return
+        sdk, b = self._selected_sdk(), self._selected_board()
+        key = f"{sdk.hpm_sdk_base if sdk else ''}|{b.name if b else ''}"
+        if key == self._samples_key:
+            return
+        self._samples_key = key
+        self._samples = []
+        self._fill_samples()
+        if sdk is None or b is None:
+            return
+        base = sdk.hpm_sdk_base
+
+        def _done(items: list[HpmSample]) -> None:
+            if key != self._samples_key:  # 期间又换了板卡 / SDK：丢弃旧结果，按当前选择重新读取
+                self._samples_key = ""
+                QTimer.singleShot(0, self._load_samples)
+                return
+            self._samples = items
+            self._fill_samples()
+            ok = sum(1 for s in items if s.supported)
+            self.log(f"先楫例程：{b.name} 可用 {ok} / {len(items)} 个")
+
+        self.cb_sample.clear()
+        self.cb_sample.addItem("正在读取 SDK 例程列表...", userData=None)
+        self.run_task("hpm_samples", "读取先楫 SDK 例程列表", lambda c: list_hpm_samples(base, b), _done)
+
+    def _fill_samples(self) -> None:
+        prev = self.cb_sample.currentData()
+        prev_rel = prev.rel if isinstance(prev, HpmSample) else ("hello_world" if not self.cb_sample.count() else "")
+        show_all = self.chk_all_samples.isChecked()
+        self.cb_sample.blockSignals(True)
+        self.cb_sample.clear()
+        self.cb_sample.addItem("（空白工程：只有 main.c）", userData="blank")
+        idx = 0
+        for s in self._samples:
+            if not s.supported and not show_all:
+                continue
+            label = s.name if s.supported else f"{s.name}  [不支持：{s.reason}]"
+            self.cb_sample.addItem(label, userData=s)
+            if s.rel == prev_rel or (not prev_rel and s.rel == "samples/hello_world"):
+                idx = self.cb_sample.count() - 1
+        self.cb_sample.setCurrentIndex(idx)
+        self.cb_sample.blockSignals(False)
+        self._on_sample_changed(idx)
+
+    def _selected_sample(self) -> HpmSample | None:
+        d = self.cb_sample.currentData()
+        return d if isinstance(d, HpmSample) else None
+
+    def _on_sample_changed(self, _idx: int) -> None:
+        s = self._selected_sample()
+        if s is None:
+            self.lbl_sample.setText("空白工程：CMakeLists.txt + src/main.c（调用 board_init），适合从零写自己的代码。")
+            name = "my_hpm_app"
+        else:
+            extra = "；双核例程，会连同 core1 一起复制，core0 编译时自动构建 core1" if s.linked_project else ""
+            self.lbl_sample.setText(f"来源：hpm_sdk/{s.rel}{extra}" + (f"\n[注意] {s.reason}" if not s.supported else ""))
+            name = Path(s.rel).name if Path(s.rel).name not in ("core0", "core1") else Path(s.rel).parent.name
+        cur = self.ed_new_name.text().strip()
+        if not cur or cur == getattr(self, "_auto_name", ""):
+            self.ed_new_name.setText(name)
+        self._auto_name = name
 
     def _refresh_build_types(self) -> None:
         b = self._selected_board()
@@ -352,6 +469,86 @@ class HpmTab(BasePage):
             _done,
             [self.btn_gen],
         )
+
+    def _create_project(self) -> None:
+        sdk, board = self._selected_sdk(), self._selected_board()
+        if sdk is None or board is None:
+            self.warn("提示", "请先在上方选择 sdk_env 和板卡。")
+            return
+        if self.cb_sample.currentData() is None:
+            self.info("提示", "例程列表还在读取中，请稍候。")
+            return
+        sample = self._selected_sample()
+        try:
+            name = validate_project_name(self.ed_new_name.text())
+        except ValueError as exc:
+            self.warn("工程名不合法", str(exc))
+            return
+        parent = self.ed_new_parent.text().strip()
+        if not parent or not Path(parent).is_dir():
+            self.warn("提示", "请选择新工程的存放位置（已存在的文件夹）。")
+            return
+        dest = Path(parent) / name
+        if dest.exists() and any(dest.iterdir()):
+            self.warn("目录已存在", f"{dest} 已存在且不为空，请换一个工程名。")
+            return
+        mono = self.ed_mono.text().strip() or None
+        if mono:
+            try:
+                Path(parent).resolve().relative_to(Path(mono).resolve())
+            except ValueError:
+                self.warn("位置不在总仓内", f"填写了总仓根目录 {mono}，新工程也必须放在总仓里面；不用总仓时请清空该栏。")
+                return
+        if sample is not None and not sample.supported:
+            if not self.ask("例程可能不支持该板卡", f"{sample.name}：{sample.reason}\n\n仍然创建？", danger=True):
+                return
+        # 编译类型要同时满足板卡与例程 app.yaml 的 excluded_targets
+        rules = getattr(self, "_rules", None)
+        build_type = self.cb_build.currentData() or "flash_xip"
+        if rules is not None:
+            avail = available_build_types(board, rules, sdk.hpm_sdk_base, sample.excluded_targets if sample else [])
+            if build_type not in avail:
+                build_type = default_build_type(board, rules, avail)
+        src = f"hpm_sdk/{sample.rel}" if sample else "空白模板"
+        if not self.ask("确认新建工程", f"将从 {src} 创建：\n{dest}\n\n板卡 {board.name}，编译类型 {build_type}，并生成 .vscode 与 .clangd。继续？"):
+            return
+        probe = self._probe_label()
+        portable = self.chk_portable.isChecked()
+        mgr = self.backup_mgr
+
+        def _task(c):
+            proj = create_hpm_project(sdk.hpm_sdk_base, parent, name, sample)
+            c.check_cancel()
+            files = generate_hpm_vscode_project_config(
+                proj, sdk, board, probe, workspace_root=mono, portable_mode=portable, backup_mgr=mgr, build_type=build_type
+            )
+            return proj, files
+
+        def _done(payload) -> None:
+            proj, files = payload
+            self.files_changed()
+            self.ed_proj.setText(str(proj))
+            self._refresh_build_types()
+            self.log(f"已新建 HPM 工程：{proj}（BOARD={files['board']}，HPM_BUILD_TYPE={files['build_type']}）")
+            ws = Path(mono) if mono else proj  # .vscode 写在 CMake 工程目录（双核例程是 core0）
+            if self.ask(
+                "新建完成",
+                f"工程已创建：{proj}\n\n用 VS Code 打开后按 Ctrl+Shift+B 编译（首次会自动执行 CMake 配置），F5 调试，F8 烧录。\n\n现在用 VS Code 打开 {ws} 吗？",
+            ):
+                self._open_in_vscode(ws)
+
+        self.run_task("project_write", "新建 HPM 工程", _task, _done, [self.btn_new])
+
+    def _open_in_vscode(self, folder: Path) -> None:
+        code = self.state.vscode().code_cmd
+        if not code or not Path(code).is_file():
+            self.warn("未找到 VS Code", "没有检测到 code.cmd，请手动用 VS Code 打开该文件夹。")
+            return
+        cmd = ["cmd.exe", "/c", code, str(folder)] if code.lower().endswith(".cmd") else [code, str(folder)]
+        try:
+            subprocess.Popen(cmd, creationflags=CREATE_NO_WINDOW, close_fds=True, env=os.environ.copy())
+        except OSError as exc:
+            self.warn("打开失败", str(exc))
 
     def _apply_ses(self) -> None:
         emp = self.ed_emp.text().strip()
