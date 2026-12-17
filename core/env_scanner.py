@@ -72,6 +72,15 @@ class ToolCheckResult:
     status: str = "missing"  # "ok" | "warning" | "conflict" | "missing"
     issues: list[str] = field(default_factory=list)
     candidates: list[ToolCandidate] = field(default_factory=list)
+    # VS Code 全局 settings.json 中显式指定且文件存在的路径（clangd.path / cortex-debug.openocdPath 等）。
+    # VS Code 插件优先使用它而不是 PATH，因此就绪判定要把它算进去。
+    settings_path: str = ""
+
+    def settings_candidate(self) -> Optional[ToolCandidate]:
+        if not self.settings_path:
+            return None
+        norm = os.path.normcase(self.settings_path)
+        return next((c for c in self.candidates if os.path.normcase(c.path) == norm), None)
 
 
 @dataclass
@@ -662,7 +671,8 @@ def scan_toolchain(
                     _add_candidate(p_exe, src_label)
 
         # 2. 补充扫描 VS Code settings.json 已配路径与常见本地目录
-        for vs_p in _vscode_settings_tool_candidates(name, vscode_settings_path):
+        settings_hits = _vscode_settings_tool_candidates(name, vscode_settings_path)
+        for vs_p in settings_hits:
             _add_candidate(vs_p, "VS Code Settings")
         for extra in _extra_local_candidates(exe):
             _add_candidate(extra, "Local Scan")
@@ -714,6 +724,7 @@ def scan_toolchain(
                 status=status,
                 issues=issues,
                 candidates=candidates,
+                settings_path=str(settings_hits[0].resolve()) if settings_hits else "",
             )
         )
 
@@ -961,8 +972,12 @@ def compute_readiness_summary(report: EnvironmentReport) -> list[tuple[str, str,
 
     # 2. 代码补全 (clangd)
     cl = tool_map.get("clangd")
+    cl_set = cl.settings_candidate() if cl else None
     if cl and cl.found and cl.status == "ok":
         summary.append(("代码补全", "ok", f"{cl.version} 就绪"))
+    elif cl_set is not None:
+        ver = f"{cl_set.version} " if cl_set.version else ""
+        summary.append(("代码补全", "ok", f"{ver}就绪（VS Code 已指定 clangd.path，无需加入 PATH）"))
     elif cl and cl.found:
         summary.append(("代码补全", "warn", "本机已装但未进 PATH（可在第 4 页写绝对路径）"))
     else:
@@ -971,8 +986,11 @@ def compute_readiness_summary(report: EnvironmentReport) -> list[tuple[str, str,
     # 3. 烧录调试 (OpenOCD 完整版)
     ocd = tool_map.get("openocd")
     has_full_ocd = bool(ocd and any(c.status == "ok" for c in ocd.candidates))
+    ocd_set = ocd.settings_candidate() if ocd else None
     if ocd and ocd.status == "ok":
         summary.append(("OpenOCD", "ok", "完整版已生效"))
+    elif ocd_set is not None and ocd_set.status == "ok":
+        summary.append(("OpenOCD", "ok", "完整版已在 VS Code 中指定（PATH 里的裁剪版/HPM 版不影响 F5 与烧录任务）"))
     elif has_full_ocd:
         summary.append(("OpenOCD", "warn", "已有完整版，但 PATH 中存在裁剪版冲突（第 4 页写绝对路径可规避）"))
     else:

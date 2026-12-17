@@ -1,4 +1,4 @@
-# STM32 & HPM VS Code Toolbox (v1.6.0)
+# STM32 & HPM VS Code Toolbox (v1.6.1)
 
 面向 STM32 与先楫 HPM6750 等 RISC-V 开发者 / 机器人战队的桌面配置与迁移工具（Python 3.11+ / PySide6）。用于部署「VS Code + CMake + GCC + Ninja + clangd + OpenOCD + 调试器」开发环境、多板 Monorepo 统一配置、旧 Keil 工程迁移，以及用 VS Code 替代 SEGGER Embedded Studio 开发 HPM 芯片。
 
@@ -32,7 +32,7 @@
    - **CubeMX CMake**：按 CMake 语法解析 `CMakeLists.txt` 后追加业务源码 / 头文件目录（保留注释与换行风格，写前自检）；生成 `.clangd`；生成或合并 `.vscode/{settings,tasks,launch}.json`，默认保留用户已有任务与调试配置。支持多板 Monorepo（`cmake.sourceDirectory` 自动升级为数组）与团队零硬编码模式（`${config:...}` 占位符）。一键试编（首次自动执行 configure）+ `clangd --check` 验收；平级共享库 `.clangd` 上下文切换。
    - **Flash/RAM 与 H7 审计**：按 ELF 头（含大小端）识别 ARM / RISC-V，自动选用 `*_FLASH.ld`，存储区占用率 + Top 25 符号；仅在链接脚本含 DTCMRAM / RAM_D2 时执行 H7 DMA 风险审计；`.ram_d2` 段一键补入（只在 SECTIONS 块内修改）。
    - **固件烧录与急救**：`.elf/.hex/.bin` 烧录（路径含空格也可）、Connect Under Reset、读取芯片信息、全片擦除（遍历全部 Flash bank）。
-   - **先楫 HPM**：hpm_sdk CMake 工程生成 / 合并 VS Code 配置（支持团队模式与 Monorepo）；老 SES `.emProject` 方案 1（展开 `$(ProjectDir)` 等宏与自定义 `macros`，无法展开的条目会列出提示）。
+   - **先楫 HPM**：板卡列表与编译类型直接读取所选 hpm_sdk（`boards/*/<板卡>.yaml`、`cmd_params.yaml`，与官方 start_gui 同一套规则），配置任务显式传 `HPM_BUILD_TYPE`（默认 `flash_xip` / `flash_sdram_xip`，不再落到只能在 RAM 中运行的 `ram`）；hpm_sdk CMake 工程生成 / 合并 VS Code 配置（支持团队模式与 Monorepo，首次 `Ctrl+Shift+B` 自动执行 CMake 配置）；老 SES `.emProject` 方案 1（展开 `$(ProjectDir)` 等宏与自定义 `macros`，无法展开的条目会列出提示）。
    - **旧 Keil 迁移**：解析 `.uvprojx`（多 Target、排除不参与编译的文件）；模式 A 零侵入 `.clangd`；模式 B 迁入 CMake（跨目录自动换算相对路径）；Keil → GCC 兼容体检（先去除注释再扫描）；CMSIS-DSP 编库：编译 Pack 自带的分组聚合源文件（FFT、矩阵、滤波等全部函数），ABI 取自工程真实编译参数，识别不出内核时报错而不是默认 M4。
 
 6. **备份回滚与实时日志**
@@ -70,7 +70,8 @@
 │   ├── flash_ops.py           # 独立烧录与芯片急救
 │   ├── keil_migrate.py        # Keil 解析、模式 A/B、兼容体检、CMSIS-DSP
 │   ├── project_verify.py      # 一键试编 + clangd 验收
-│   ├── hpm_support.py         # 先楫 sdk_env 与 SES 工程
+│   ├── hpm_support.py         # 先楫 sdk_env、HPM VS Code 配置与 SES 工程
+│   ├── hpm_board.py           # 读取 hpm_sdk 板卡 / 例程 / 编译类型 yaml，新建工程
 │   └── project_migrator.py    # 兼容层（转发导出上述模块）
 ├── ui/
 │   ├── main_window.py         # 主窗口骨架、日志区、关窗流程

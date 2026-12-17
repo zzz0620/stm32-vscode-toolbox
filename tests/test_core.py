@@ -971,5 +971,173 @@ class TestReviewRegressions(unittest.TestCase):
             self.assertFalse(any(p.name.startswith("_old_") for p in root.iterdir()))
 
 
+def _make_fake_hpm_sdk(root: Path) -> HpmSdkInstallation:
+    """最小 sdk_env：两块板卡（一块带 SDRAM 双核、一块不带）+ 三个例程 + cmd_params.yaml。"""
+    sdk = root / "hpm_sdk"
+    for name, soc, series, ocd_soc, probe, ram, feats in (
+        ("evk_big", "HPMBIG", "HPMB", "hpmbig-dual-core", "cmsis_dap", "sdram", ["board_sdram", "board_lcd"]),
+        ("evk_small", "HPMSMALL", "HPMS", "hpmsmall", "ft2232", "", []),
+    ):
+        b = sdk / "boards" / name
+        b.mkdir(parents=True)
+        (b / "CMakeLists.txt").write_text("", encoding="utf-8")
+        ram_blk = f"    on-board-ram:\n      type: {ram}\n      size: 32M\n" if ram else ""
+        feat_blk = "    feature:\n" + "".join(f"      - {f}\n" for f in feats) if feats else ""
+        (b / f"{name}.yaml").write_text(
+            f"board:\n    soc: {soc}\n    openocd-soc: {ocd_soc}\n    openocd-probe: {probe}\n{ram_blk}{feat_blk}"
+            "    excluded_samples:\n      - samples/excluded_one\n",
+            encoding="utf-8",
+        )
+        s = sdk / "soc" / series / soc
+        s.mkdir(parents=True)
+        (s / "soc_modules.list").write_text("HPMSOC_HAS_HPMSDK_GPIO=y\n" + ("HPMSOC_HAS_HPMSDK_MULTICORE=y\n" if ram else ""), encoding="utf-8")
+    scripts = sdk / "boards" / "openocd" / "soc"
+    scripts.mkdir(parents=True)
+    for cfg in ("hpmbig-dual-core", "hpmbig-single-core", "hpmsmall"):
+        (scripts / f"{cfg}.cfg").write_text("", encoding="utf-8")
+    app_cmake = "find_package(hpm-sdk REQUIRED HINTS $ENV{HPM_SDK_BASE})\nproject(x)\n"
+    for rel, app_yaml, extra in (
+        ("hello_world", "", {}),
+        ("lcd_demo", "dependency:\n  - board_lcd || board_lcd_rgb\nexcluded_targets:\n  - flash_xip\n", {}),
+        ("excluded_one", "", {}),
+        ("mc/core0", "linked_project:\n  project_path: ../core1\n  build_type: sec_core_img\n", {"sdk_app_src(../common/c.c)": True}),
+        ("mc/core1", "", {}),
+    ):
+        d = sdk / "samples" / rel
+        d.mkdir(parents=True)
+        (d / "CMakeLists.txt").write_text(app_cmake + "".join(f"{k}\n" for k in extra), encoding="utf-8")
+        if app_yaml:
+            (d / "app.yaml").write_text(app_yaml, encoding="utf-8")
+    (sdk / "samples" / "mc" / "common").mkdir(parents=True)
+    (sdk / "samples" / "mc" / "common" / "c.c").write_text("", encoding="utf-8")
+    (sdk / "samples" / "mc" / "unrelated").mkdir()
+    (root / "cmd_params.yaml").write_text(
+        "hpm-build-type:\n  ram: ~\n  flash_xip: ~\n  flash_sdram_xip:\n    on-board-ram: [sdram]\n"
+        "  sec_core_img:\n    feature: [multicore]\ndefault-type:\n  default: [flash_sdram_xip, flash_xip]\n",
+        encoding="utf-8",
+    )
+    return HpmSdkInstallation(str(root), "1.13.0", str(sdk), r"X:\tc", "", "", "", "", r"X:\ocd.exe", str(sdk / "boards" / "openocd"), r"X:\ninja.exe")
+
+
+class TestHpmBoardsAndBuildType(unittest.TestCase):
+    """回归：HPM 配置必须显式传 HPM_BUILD_TYPE（否则 SDK 默认 ram，掉电重启程序丢失）；板卡来自 SDK。"""
+
+    def test_boards_build_types_and_samples(self) -> None:
+        from core.hpm_board import available_build_types, default_build_type, list_hpm_boards, list_hpm_samples, load_build_type_rules
+
+        with tempfile.TemporaryDirectory() as td:
+            sdk = _make_fake_hpm_sdk(Path(td))
+            boards = {b.name: b for b in list_hpm_boards(sdk.hpm_sdk_base)}
+            self.assertEqual(set(boards), {"evk_big", "evk_small"})
+            rules = load_build_type_rules(sdk.root_dir)
+            big, small = boards["evk_big"], boards["evk_small"]
+            self.assertEqual(available_build_types(big, rules, sdk.hpm_sdk_base), ["ram", "flash_xip", "flash_sdram_xip"])
+            self.assertEqual(default_build_type(big, rules, available_build_types(big, rules, sdk.hpm_sdk_base)), "flash_sdram_xip")
+            # 无 SDRAM 的板卡不能选 flash_sdram_xip，默认回落 flash_xip
+            self.assertEqual(default_build_type(small, rules, available_build_types(small, rules, sdk.hpm_sdk_base)), "flash_xip")
+            # app.yaml excluded_targets 生效
+            self.assertNotIn("flash_xip", available_build_types(big, rules, sdk.hpm_sdk_base, ["flash_xip"]))
+
+            by_big = {s.name: s for s in list_hpm_samples(sdk.hpm_sdk_base, big)}
+            by_small = {s.name: s for s in list_hpm_samples(sdk.hpm_sdk_base, small)}
+            self.assertNotIn("mc/core1", by_big)  # 第二核工程默认隐藏
+            self.assertTrue(by_big["lcd_demo"].supported)
+            self.assertFalse(by_small["lcd_demo"].supported)  # 缺 board_lcd
+            self.assertFalse(by_big["excluded_one"].supported)
+
+    def test_generated_tasks_pass_build_type(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sdk = _make_fake_hpm_sdk(Path(td) / "env")
+            proj = Path(td) / "proj"
+            proj.mkdir()
+            files = generate_hpm_vscode_project_config(proj, sdk, "evk_big")
+            self.assertEqual(files["build_type"], "flash_sdram_xip")
+            settings = parse_jsonc(Path(files["settings"]).read_text(encoding="utf-8"))
+            self.assertEqual(settings["cmake.configureSettings"]["HPM_BUILD_TYPE"], "flash_sdram_xip")
+            self.assertEqual(settings["cmake.configureSettings"]["BOARD"], "evk_big")
+            tasks = parse_jsonc(Path(files["tasks"]).read_text(encoding="utf-8"))["tasks"]
+            cfg = next(t for t in tasks if "Configure" in t["label"])
+            build = next(t for t in tasks if t["label"] == "HPM: Build")
+            flash = next(t for t in tasks if "Flash" in t["label"])
+            for t in (cfg, build):
+                self.assertIn("'-DHPM_BUILD_TYPE=flash_sdram_xip'", t["command"])
+            self.assertIn("build.ninja", build["command"])  # 首次编译自动配置
+            # 单核调试优先用 single-core 脚本，下载器默认取板卡 yaml
+            self.assertIn("soc/hpmbig-single-core.cfg", flash["args"])
+            self.assertIn("probes/cmsis_dap.cfg", flash["args"])
+            # 显式指定编译类型与下载器
+            files = generate_hpm_vscode_project_config(proj, sdk, "evk_small", probe_label="J-Link", build_type="ram")
+            tasks = parse_jsonc(Path(files["tasks"]).read_text(encoding="utf-8"))["tasks"]
+            flash = next(t for t in tasks if "Flash" in t["label"])
+            self.assertIn("probes/jlink.cfg", flash["args"])
+            self.assertIn("soc/hpmsmall.cfg", flash["args"])
+            # 旧版 chip_key 仍可用，且不再落到 ram
+            self.assertEqual(generate_hpm_vscode_project_config(proj, sdk, "HPM6750 (单核 / EVK2)")["build_type"], "flash_xip")
+
+    def test_create_project_copies_referenced_dirs(self) -> None:
+        from core.hpm_board import create_hpm_project, list_hpm_boards, list_hpm_samples
+
+        with tempfile.TemporaryDirectory() as td:
+            sdk = _make_fake_hpm_sdk(Path(td) / "env")
+            big = next(b for b in list_hpm_boards(sdk.hpm_sdk_base) if b.name == "evk_big")
+            mc = next(s for s in list_hpm_samples(sdk.hpm_sdk_base, big) if s.name == "mc/core0")
+            out = Path(td) / "out"
+            proj = create_hpm_project(sdk.hpm_sdk_base, out, "my_mc", mc)
+            self.assertEqual(proj, out / "my_mc" / "core0")
+            self.assertTrue((out / "my_mc" / "common" / "c.c").is_file())
+            self.assertTrue((out / "my_mc" / "core1" / "CMakeLists.txt").is_file())
+            self.assertFalse((out / "my_mc" / "unrelated").exists())
+            with self.assertRaises(FileExistsError):
+                create_hpm_project(sdk.hpm_sdk_base, out, "my_mc", mc)
+            blank = create_hpm_project(sdk.hpm_sdk_base, out, "blank", None)
+            self.assertIn("find_package(hpm-sdk", (blank / "CMakeLists.txt").read_text(encoding="utf-8"))
+            with self.assertRaises(ValueError):
+                create_hpm_project(sdk.hpm_sdk_base, out, "../escape", None)
+            # 双核例程强制使用 dual-core 脚本
+            files = generate_hpm_vscode_project_config(proj, sdk, big)
+            flash = next(t for t in parse_jsonc(Path(files["tasks"]).read_text(encoding="utf-8"))["tasks"] if "Flash" in t["label"])
+            self.assertIn("soc/hpmbig-dual-core.cfg", flash["args"])
+
+
+class TestReadinessHonorsVSCodeSettings(unittest.TestCase):
+    """回归：clangd.path / cortex-debug.openocdPath 已在 VS Code 指定时，卡片不应再报「注意」。"""
+
+    def _report(self, tools):
+        from core.env_scanner import CubeMXInfo, EnvironmentReport, KeilInfo, ProxyConfig, VSCodePaths
+
+        return EnvironmentReport(
+            vscode=VSCodePaths(found=True), keil=KeilInfo(found=False), proxy=ProxyConfig(),
+            user_path_entries=[], machine_path_entries=[], tools=tools, probes=[], com_ports=[],
+            cubemx=CubeMXInfo(found=False),
+        )
+
+    def test_settings_path_makes_ready(self) -> None:
+        from core.env_scanner import ToolCandidate, ToolCheckResult
+
+        cl_path = r"C:\x\clangd.exe"
+        good_ocd, hpm_ocd = r"E:\Tools\openocd\bin\openocd.exe", r"E:\sdk_env\tools\openocd\openocd.exe"
+        tools = [
+            ToolCheckResult("clangd", "clangd.exe", True, cl_path, "clangd 23", "warning", ["未加入 PATH"],
+                            [ToolCandidate(cl_path, "VS Code Settings", "clangd 23")]),
+            ToolCheckResult("openocd", "openocd.exe", True, hpm_ocd, "", "conflict", ["裁剪版冲突"],
+                            [ToolCandidate(hpm_ocd, "Machine PATH", status="conflict", active=True),
+                             ToolCandidate(good_ocd, "User PATH", status="ok")]),
+        ]
+        rows = {n: (s, d) for n, s, d in compute_readiness_summary(self._report(tools))}
+        self.assertEqual(rows["代码补全"][0], "warn")
+        self.assertEqual(rows["OpenOCD"][0], "warn")
+
+        tools[0].settings_path = cl_path
+        tools[1].settings_path = good_ocd
+        rows = {n: (s, d) for n, s, d in compute_readiness_summary(self._report(tools))}
+        self.assertEqual(rows["代码补全"][0], "ok")
+        self.assertEqual(rows["OpenOCD"][0], "ok")
+
+        # VS Code 指定的是裁剪版时仍然要提示
+        tools[1].settings_path = hpm_ocd
+        rows = {n: (s, d) for n, s, d in compute_readiness_summary(self._report(tools))}
+        self.assertEqual(rows["OpenOCD"][0], "warn")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

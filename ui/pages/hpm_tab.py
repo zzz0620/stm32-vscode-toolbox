@@ -6,10 +6,19 @@ from pathlib import Path
 
 from PySide6.QtWidgets import QComboBox, QFileDialog, QGridLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout
 
+from core.hpm_board import (
+    BUILD_TYPE_DESC,
+    HpmBoard,
+    available_build_types,
+    default_build_type,
+    list_hpm_boards,
+    load_build_type_rules,
+)
 from core.hpm_support import (
-    HPM_CHIP_CATALOG,
     HPM_PROBES,
     HpmSdkInstallation,
+    _load_yaml,
+    _str_list,
     detect_hpm_sdks,
     detect_ses_installations,
     generate_hpm_vscode_project_config,
@@ -17,6 +26,8 @@ from core.hpm_support import (
     generate_ses_vscode_tasks_and_launch,
     inspect_hpm_sdk_dir,
 )
+
+PROBE_FROM_BOARD = "按板卡默认（board yaml 的 openocd-probe）"
 from core.project_verify import ProjectVerifyResult, verify_project_build_and_clangd
 from ui.common import AppContext, BasePage, button_row, group, hint_label, option_checkbox
 from ui.pages.cmake_tab import verify_message
@@ -45,13 +56,15 @@ class HpmTab(BasePage):
         btn_pick = QPushButton("选 sdk_env...")
         btn_pick.clicked.connect(self._browse_sdk)
         self.lbl_sdk = hint_label("待探测本机先楫 sdk_env...")
-        self.cb_chip = QComboBox()
-        for k, meta in HPM_CHIP_CATALOG.items():
-            self.cb_chip.addItem(f"{k} — {meta['desc']}", userData=k)
+        self.cb_chip = QComboBox()  # 板卡列表来自所选 SDK 的 hpm_sdk/boards
+        self.cb_chip.currentIndexChanged.connect(self._on_board_changed)
+        self.cb_build = QComboBox()
+        self.lbl_board = hint_label("")
         self.cb_probe = QComboBox()
-        self.cb_probe.addItems(list(HPM_PROBES.keys()))
+        self.cb_probe.addItems([PROBE_FROM_BOARD, *HPM_PROBES.keys()])
         self.ed_proj = QLineEdit()
         self.ed_proj.setPlaceholderText("选择 HPM CMake 工程根目录（含 CMakeLists.txt）")
+        self.ed_proj.editingFinished.connect(self._refresh_build_types)
         btn_proj = QPushButton("浏览工程...")
         btn_proj.clicked.connect(self._browse_proj)
         self.ed_mono = QLineEdit()
@@ -64,18 +77,21 @@ class HpmTab(BasePage):
         g.addWidget(button_row(btn_rescan, btn_pick), 1, 1, 1, 2)
         g.addWidget(QLabel("SDK 详情："), 2, 0)
         g.addWidget(self.lbl_sdk, 2, 1, 1, 2)
-        g.addWidget(QLabel("目标芯片/板卡："), 3, 0)
+        g.addWidget(QLabel("目标板卡："), 3, 0)
         g.addWidget(self.cb_chip, 3, 1, 1, 2)
-        g.addWidget(QLabel("调试下载器："), 4, 0)
-        g.addWidget(self.cb_probe, 4, 1, 1, 2)
-        g.addWidget(QLabel("HPM 工程目录："), 5, 0)
-        g.addWidget(self.ed_proj, 5, 1)
-        g.addWidget(btn_proj, 5, 2)
-        g.addWidget(QLabel("总仓根目录(可选)："), 6, 0)
-        g.addWidget(self.ed_mono, 6, 1)
-        g.addWidget(btn_mono, 6, 2)
-        g.addWidget(QLabel("ELF 相对路径："), 7, 0)
-        g.addWidget(self.ed_elf, 7, 1, 1, 2)
+        g.addWidget(self.lbl_board, 4, 1, 1, 2)
+        g.addWidget(QLabel("编译类型："), 5, 0)
+        g.addWidget(self.cb_build, 5, 1, 1, 2)
+        g.addWidget(QLabel("调试下载器："), 6, 0)
+        g.addWidget(self.cb_probe, 6, 1, 1, 2)
+        g.addWidget(QLabel("HPM 工程目录："), 7, 0)
+        g.addWidget(self.ed_proj, 7, 1)
+        g.addWidget(btn_proj, 7, 2)
+        g.addWidget(QLabel("总仓根目录(可选)："), 8, 0)
+        g.addWidget(self.ed_mono, 8, 1)
+        g.addWidget(btn_mono, 8, 2)
+        g.addWidget(QLabel("ELF 相对路径："), 9, 0)
+        g.addWidget(self.ed_elf, 9, 1, 1, 2)
         g.setColumnStretch(1, 1)
         layout.addWidget(box)
 
@@ -179,6 +195,7 @@ class HpmTab(BasePage):
     def _on_sdk_changed(self, _idx: int) -> None:
         sdk = self._selected_sdk()
         self.state.selected_hpm_sdk = sdk
+        self._populate_boards(sdk)
         if sdk is None:
             self.lbl_sdk.setText(f"未选中 sdk_env：可在「工具链与离线包」页下载官方版到 {self.state.install_root() / 'hpm_sdk_env'}。")
             return
@@ -186,6 +203,60 @@ class HpmTab(BasePage):
             f"版本：v{sdk.version or '未知'} | RISC-V GCC：{sdk.gcc_exe or '未找到'}\n"
             f"HPM OpenOCD：{sdk.openocd_exe or '未找到'} | 脚本：{sdk.openocd_scripts_dir or '未找到'}"
         )
+
+    # ------------------------------------------------------------------
+    # 板卡 / 编译类型（读 SDK 自带的 yaml，和官方 start_gui 同一套规则）
+    def _populate_boards(self, sdk: HpmSdkInstallation | None) -> None:
+        prev = self._selected_board()
+        prev_name = prev.name if prev else "hpm6750evk2"
+        self.cb_chip.blockSignals(True)
+        self.cb_chip.clear()
+        boards = list_hpm_boards(sdk.hpm_sdk_base) if sdk else []
+        for b in boards:
+            self.cb_chip.addItem(b.display_label, userData=b)
+        if not boards:
+            self.cb_chip.addItem("先选择 sdk_env（板卡列表来自 hpm_sdk/boards）", userData=None)
+        idx = next((i for i, b in enumerate(boards) if b.name == prev_name), 0)
+        self.cb_chip.setCurrentIndex(idx)
+        self.cb_chip.blockSignals(False)
+        self._rules = load_build_type_rules(sdk.root_dir) if sdk else None
+        self._on_board_changed(idx)
+
+    def _selected_board(self) -> HpmBoard | None:
+        d = self.cb_chip.currentData() if self.cb_chip.count() else None
+        return d if isinstance(d, HpmBoard) else None
+
+    def _on_board_changed(self, _idx: int) -> None:
+        b = self._selected_board()
+        if b is None:
+            self.lbl_board.setText("")
+        else:
+            ram = f"外部 RAM：{b.on_board_ram.upper()}" if b.on_board_ram else "无外部 RAM"
+            self.lbl_board.setText(f"SoC {b.soc} | {ram} | OpenOCD：soc/{b.openocd_soc}.cfg + probes/{b.openocd_probe}.cfg")
+        self._refresh_build_types()
+
+    def _refresh_build_types(self) -> None:
+        b = self._selected_board()
+        sdk = self._selected_sdk()
+        prev = self.cb_build.currentData()
+        self.cb_build.clear()
+        rules = getattr(self, "_rules", None)
+        if b is None or sdk is None or rules is None:
+            self.cb_build.addItem("flash_xip — " + BUILD_TYPE_DESC["flash_xip"], userData="flash_xip")
+            return
+        proj = self.ed_proj.text().strip()
+        excluded = _str_list(_load_yaml(Path(proj) / "app.yaml").get("excluded_targets")) if proj and (Path(proj) / "app.yaml").is_file() else []
+        avail = available_build_types(b, rules, sdk.hpm_sdk_base, excluded)
+        dft = default_build_type(b, rules, avail)
+        for bt in avail:
+            tag = "（默认）" if bt == dft else ""
+            self.cb_build.addItem(f"{bt}{tag} — {BUILD_TYPE_DESC.get(bt, '')}", userData=bt)
+        want = prev if prev in avail else dft
+        self.cb_build.setCurrentIndex(max(0, avail.index(want) if want in avail else 0))
+
+    def _probe_label(self) -> str:
+        t = self.cb_probe.currentText()
+        return "" if t == PROBE_FROM_BOARD else t
 
     def _rescan(self) -> None:
         root = self.state.install_root()
@@ -221,6 +292,7 @@ class HpmTab(BasePage):
         chosen = QFileDialog.getExistingDirectory(self, "选择 HPM 工程目录", self.dialog_dir(self.ed_proj.text().strip() or hint))
         if chosen:
             self.ed_proj.setText(chosen)
+            self._refresh_build_types()
 
     def _browse_emp(self) -> None:
         chosen, _ = QFileDialog.getOpenFileName(self, "选择 SEGGER Embedded Studio 工程文件", self.dialog_dir(self.ed_emp.text().strip()), "SES Project (*.emProject)")
@@ -250,15 +322,22 @@ class HpmTab(BasePage):
         ws = Path(mono) if mono else Path(proj)
         if not self.ask("确认写入 HPM 工程配置", f"将合并写入 {ws / '.vscode'} 与 {Path(proj) / '.clangd'}（已有任务与调试配置会保留，写入前自动备份）。继续？"):
             return
-        chip_key = self.cb_chip.currentData() or "HPM6750 (单核 / EVK2)"
-        probe = self.cb_probe.currentText()
+        board = self._selected_board()
+        if board is None:
+            self.warn("提示", "所选 sdk_env 中没有找到板卡（hpm_sdk/boards）。")
+            return
+        build_type = self.cb_build.currentData() or "flash_xip"
+        probe = self._probe_label()
         elf_rel = self.ed_elf.text().strip() or "build/output/demo.elf"
         portable = self.chk_portable.isChecked()
         mgr = self.backup_mgr
 
         def _done(files: dict) -> None:
             self.files_changed()
-            msg = f"已生成 HPM VS Code 配置（{sdk.display_label}）：\n" + "\n".join(f"- {k}: {v}" for k, v in files.items())
+            msg = f"已生成 HPM VS Code 配置（{sdk.display_label}，BOARD={files['board']}，HPM_BUILD_TYPE={files['build_type']}）：\n" + "\n".join(
+                f"- {k}: {v}" for k, v in files.items() if k in ("settings", "clangd", "tasks", "launch")
+            )
+            msg += "\n\n在 VS Code 按 Ctrl+Shift+B 编译（首次会自动执行 CMake 配置），F5 调试。"
             if portable:
                 msg += "\n\n[提示] 团队模式：请在第 4 页勾选「写入本机工具路径变量」并应用，写入 embedded.hpmSdkBase 等变量。"
             self.log(msg.replace("\n", " | "))
@@ -267,7 +346,9 @@ class HpmTab(BasePage):
         self.run_task(
             "project_write",
             "生成 HPM VS Code 配置",
-            lambda c: generate_hpm_vscode_project_config(proj, sdk, chip_key, probe, elf_rel, workspace_root=mono, portable_mode=portable, backup_mgr=mgr),
+            lambda c: generate_hpm_vscode_project_config(
+                proj, sdk, board, probe, elf_rel, workspace_root=mono, portable_mode=portable, backup_mgr=mgr, build_type=build_type
+            ),
             _done,
             [self.btn_gen],
         )
@@ -284,8 +365,9 @@ class HpmTab(BasePage):
         gen_tasks = self.chk_ses_tasks.isChecked()
         if not self.ask("确认写入 SES 工程文件", f"将在 {Path(emp).parent} 写入 compile_commands.json / .clangd / .gitignore" + ("，并合并 .vscode/tasks.json 与 launch.json" if gen_tasks else "") + "（写入前自动备份）。继续？"):
             return
-        chip_key = self.cb_chip.currentData() or "HPM6750 (双核 / EVK2)"
-        probe = self.cb_probe.currentText()
+        board = self._selected_board()
+        chip_key = board if board is not None else "HPM6750 (双核 / EVK2)"
+        probe = self._probe_label()
         sdk = self._selected_sdk()
         mgr = self.backup_mgr
 

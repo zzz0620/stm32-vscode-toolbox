@@ -102,6 +102,43 @@ class TestMainWindowSmoke(unittest.TestCase):
             w.close()
             _wait(w.runner)
 
+    def test_buttons_not_clipped(self) -> None:
+        """回归：FlowLayout 首次布局时跳过了"尚未显示"的按钮，按钮停在默认 640x480 几何上被父容器裁掉。"""
+        from PySide6.QtCore import QRect
+        from PySide6.QtWidgets import QTabWidget
+
+        from ui.main_window import MainWindow
+
+        with tempfile.TemporaryDirectory() as td:
+            w = MainWindow(auto_scan=False, backup_root=os.path.join(td, "b"))
+            w.resize(1280, 800)
+            w.show()
+            clipped: list[str] = []
+
+            def check(tag: str) -> None:
+                for b in w.findChildren(QPushButton):
+                    par = b.parentWidget()
+                    if par is None or not b.isVisible():
+                        continue
+                    if not QRect(0, 0, par.width(), par.height()).contains(b.geometry()):
+                        clipped.append(f"{tag}: {b.text()} {b.geometry()} in {par.size()}")
+
+            for i in range(w.nav.count()):
+                w.nav.setCurrentRow(i)
+                _APP.processEvents()
+                tabs = w.pages.currentWidget().findChildren(QTabWidget)
+                if tabs:
+                    for t in tabs:
+                        for j in range(t.count()):
+                            t.setCurrentIndex(j)
+                            _APP.processEvents()
+                            check(f"page{i}/{t.tabText(j)}")
+                else:
+                    check(f"page{i}")
+            self.assertEqual(clipped, [])
+            w.close()
+            _wait(w.runner)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

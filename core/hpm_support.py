@@ -10,6 +10,17 @@ from pathlib import Path
 from typing import Optional
 
 from core.backup import BackupManager
+from core.hpm_board import (
+    HpmBoard,
+    HpmOpenocdCfg,
+    _load_yaml,
+    _str_list,
+    available_build_types,
+    default_build_type,
+    list_hpm_boards,
+    load_build_type_rules,
+    resolve_openocd_cfg,
+)
 from core.jsonc import write_json_atomic
 from core.paths import hpm_sdk_search_roots, segger_search_roots
 from core.vscode_workspace import (
@@ -216,27 +227,95 @@ def detect_hpm_sdks(extra_roots: Optional[list[Path | str]] = None) -> list[HpmS
 # ----------------------------------------------------------------------
 # HPM CMake 工程（hpm_sdk 原生 CMake 流程）
 # ----------------------------------------------------------------------
+@dataclass(frozen=True)
+class HpmTarget:
+    board_name: str
+    ocd: HpmOpenocdCfg
+    board: Optional[HpmBoard] = None  # None 表示旧版内置目录（HPM_CHIP_CATALOG）
+
+
+def resolve_hpm_target(
+    sdk: Optional[HpmSdkInstallation],
+    board: "HpmBoard | str",
+    probe_label: str = "",
+    single_core: bool = True,
+) -> HpmTarget:
+    """把 UI 选择（SDK 板卡对象 / 板卡名 / 旧版 chip_key）解析成 BOARD 名与 OpenOCD 脚本。
+
+    probe_label 为空或不在 HPM_PROBES 中时，使用板卡 yaml 的 openocd-probe。
+    """
+    probe_cfg = HPM_PROBES.get(probe_label, "")
+    if isinstance(board, str) and board in HPM_CHIP_CATALOG:
+        meta = HPM_CHIP_CATALOG[board]
+        return HpmTarget(meta["board"], HpmOpenocdCfg(probe_cfg or "probes/cmsis_dap.cfg", meta["soc_cfg"], meta["board_cfg"]))
+    if isinstance(board, str):
+        if sdk is None:
+            raise ValueError(f"未选择 sdk_env，无法解析板卡 {board}")
+        hit = next((b for b in list_hpm_boards(sdk.hpm_sdk_base) if b.name == board), None)
+        if hit is None:
+            raise ValueError(f"在 {sdk.hpm_sdk_base}\\boards 中找不到板卡 {board}")
+        board = hit
+    scripts = sdk.openocd_scripts_dir if sdk and sdk.openocd_scripts_dir else str(Path(board.board_dir).parent / "openocd")
+    return HpmTarget(board.name, resolve_openocd_cfg(board, scripts, probe_cfg, single_core=single_core), board)
+
+
+def default_hpm_build_type(sdk: HpmSdkInstallation, target: HpmTarget, project_dir: Path | str = "") -> str:
+    """与官方 start_gui 相同的默认编译类型（cmd_params.yaml 的 default-type），并避开工程 app.yaml 排除的类型。"""
+    if target.board is None:
+        return "flash_xip"
+    rules = load_build_type_rules(sdk.root_dir)
+    excluded: list[str] = []
+    app = Path(project_dir) / "app.yaml" if project_dir else None
+    if app is not None and app.is_file():
+        excluded = _str_list(_load_yaml(app).get("excluded_targets"))
+    avail = available_build_types(target.board, rules, sdk.hpm_sdk_base, excluded)
+    return default_build_type(target.board, rules, avail)
+
+
+def _ws_path(layout, abs_path: str) -> str:
+    """工作区内的路径写成 ${workspaceFolder}/...，工作区外保持绝对路径。"""
+    p = Path(abs_path).resolve()
+    try:
+        rel = p.relative_to(layout.workspace_dir)
+    except ValueError:
+        return to_posix(str(p))
+    return "${workspaceFolder}" + ("" if str(rel) == "." else "/" + rel.as_posix())
+
+
 def generate_hpm_vscode_project_config(
     project_dir: Path | str,
     sdk: HpmSdkInstallation,
-    chip_key: str,
-    probe_label: str = "CMSIS-DAP / DAPLink",
+    chip_key: "HpmBoard | str",
+    probe_label: str = "",
     elf_rel_path: str = "build/output/demo.elf",
     workspace_root: Optional[Path | str] = None,
     portable_mode: bool = False,
     merge_existing: bool = True,
     backup_mgr: Optional[BackupManager] = None,
+    build_type: str = "",
+    cmake_build_type: str = "debug",
+    single_core: bool = True,
 ) -> dict[str, str]:
     """为 HPM CMake 工程生成/合并 .vscode/{settings,tasks,launch}.json 与 .clangd。
 
+    - chip_key：SDK 板卡（HpmBoard 或板卡名），也兼容旧版 HPM_CHIP_CATALOG 的键；
+    - build_type：HPM_BUILD_TYPE（ram / flash_xip / flash_sdram_xip ...）；为空时按 SDK 默认规则选择。
+      必须显式传给 CMake：hpm_sdk 未指定时默认 ram，烧录后掉电重启程序不会运行；
     - portable_mode=True：仓库内只写 ``${config:embedded.*}`` / ``${env:*}`` 占位符，本机路径放在用户全局设置；
     - 默认与已有 tasks/launch 合并，保留用户自己的条目；Monorepo 时写入总仓 .vscode/。
     """
     layout = resolve_layout(project_dir, workspace_root)
-    chip_meta = HPM_CHIP_CATALOG.get(chip_key) or next(iter(HPM_CHIP_CATALOG.values()))
-    probe_cfg = HPM_PROBES.get(probe_label, "probes/cmsis_dap.cfg")
-    board_name = chip_meta["board"]
-    soc_cfg, board_cfg = chip_meta["soc_cfg"], chip_meta["board_cfg"]
+    app_yaml = layout.project_dir / "app.yaml"
+    if single_core and app_yaml.is_file() and isinstance(_load_yaml(app_yaml).get("linked_project"), dict):
+        single_core = False  # 双核例程（core0 自动构建 core1）必须用 dual-core 脚本
+    target = resolve_hpm_target(sdk, chip_key, probe_label, single_core=single_core)
+    board_name = target.board_name
+    probe_cfg, soc_cfg, board_cfg = target.ocd.probe_cfg, target.ocd.soc_cfg, target.ocd.board_cfg
+    build_type = (build_type or default_hpm_build_type(sdk, target, layout.project_dir)).strip().lower()
+    cmake_build_type = (cmake_build_type or "debug").strip().lower()
+    if cmake_build_type not in ("debug", "release"):
+        raise ValueError("cmake_build_type 只能是 debug 或 release")
+    custom_board_dir = target.board.board_dir if target.board is not None and target.board.custom else ""
 
     if portable_mode:
         sdk_base = "${config:embedded.hpmSdkBase}"
@@ -256,6 +335,10 @@ def generate_hpm_vscode_project_config(
         ninja = to_posix(sdk.ninja_exe) or "ninja"
         cmake_env = {"HPM_SDK_BASE": sdk_base, "GNURISCV_TOOLCHAIN_PATH": tc_dir}
         query_driver = f"--query-driver={tc_dir}/bin/riscv32-unknown-elf-gcc*,{tc_dir}/bin/riscv32-unknown-elf-g++*"
+    # hpm_sdk 的 CMake 脚本要调用带 PyYAML 的 Python：优先用 sdk_env 自带的 tools/python3（与官方 start_cmd 一致），
+    # 否则会落到系统 Python，队友电脑上没装 PyYAML 就会配置失败
+    sdk_python = f"{sdk_base}/../tools/python3" if portable_mode else to_posix(str(Path(sdk.root_dir) / "tools" / "python3"))
+    cmake_env = {**cmake_env, "PATH": f"{sdk_python};${{env:PATH}}"}
 
     settings_path = layout.vscode_dir / "settings.json"
     tasks_path = layout.vscode_dir / "tasks.json"
@@ -263,10 +346,19 @@ def generate_hpm_vscode_project_config(
     clangd_path = layout.project_dir / ".clangd"
 
     build_dir_rel = "build"
+    cfg_settings: dict = {
+        "BOARD": board_name,
+        "HPM_BUILD_TYPE": build_type,
+        "CMAKE_BUILD_TYPE": cmake_build_type,
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+    }
+    board_search = _ws_path(layout, str(Path(custom_board_dir).parent)) if custom_board_dir else ""
+    if board_search:
+        cfg_settings["BOARD_SEARCH_PATH"] = board_search
     settings_patch: dict = {
         "cmake.generator": "Ninja",
         "cmake.configureEnvironment": cmake_env,
-        "cmake.configureSettings": {"BOARD": board_name, "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"},
+        "cmake.configureSettings": cfg_settings,
         "clangd.arguments": [a for a in CLANGD_BASE_ARGS if not a.startswith("--query-driver")] + [query_driver],
         "cmake.statusbar.advanced": {"debug": {"visibility": "hidden"}, "launch": {"visibility": "hidden"}},
     }
@@ -289,26 +381,45 @@ def generate_hpm_vscode_project_config(
 
     cwd = layout.cwd_var
     prefix = f"{layout.project_dir.name}: " if layout.is_monorepo else ""
-    cfg_label = f"{prefix}HPM: Configure ({board_name})"
+    cfg_label = f"{prefix}HPM: Configure ({board_name}, {build_type})"
     build_label = f"{prefix}HPM: Build"
     flash_label = f"{prefix}HPM: Flash (OpenOCD)"
-    ocd_args = ["-s", ocd_scripts, "-f", probe_cfg, "-f", soc_cfg, "-f", board_cfg]
+    ocd_args = ["-s", ocd_scripts]
+    if custom_board_dir:
+        ocd_args += ["-s", _ws_path(layout, custom_board_dir)]
+    ocd_args += ["-f", probe_cfg, "-f", soc_cfg, "-f", board_cfg]
 
-    configure_cmd = (
+    cmake_defs = [
+        f"-DCMAKE_MAKE_PROGRAM={ninja}",
+        f"-DBOARD={board_name}",
+        f"-DHPM_BUILD_TYPE={build_type}",
+        f"-DCMAKE_BUILD_TYPE={cmake_build_type}",
+        "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+    ]
+    if board_search:
+        cmake_defs.append(f"-DBOARD_SEARCH_PATH={board_search}")
+    env_prefix = (
         f"$env:HPM_SDK_BASE = {ps_quote(sdk_base)}; "
         f"$env:GNURISCV_TOOLCHAIN_PATH = {ps_quote(tc_dir)}; "
-        f"cmake -G Ninja {ps_quote('-DCMAKE_MAKE_PROGRAM=' + ninja)} -DBOARD={board_name} "
-        f"-DCMAKE_EXPORT_COMPILE_COMMANDS=ON -B {build_dir_rel} -S ."
+        f"$env:PATH = {ps_quote(sdk_python + ';')} + $env:PATH; "
+    )
+    configure_core = f"cmake -G Ninja {' '.join(ps_quote(d) for d in cmake_defs)} -B {build_dir_rel} -S ."
+    configure_cmd = env_prefix + configure_core
+    # 首次编译（还没有 build.ninja）时先自动配置，新建工程后直接 Ctrl+Shift+B 即可
+    build_cmd = (
+        env_prefix
+        + f"if (-not (Test-Path -LiteralPath '{build_dir_rel}/build.ninja')) {{ {configure_core}; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }} }}; "
+        + f"cmake --build {build_dir_rel}"
     )
     new_tasks = [
-        shell_task(cfg_label, configure_cmd, cwd=cwd, detail=f"hpm_sdk CMake 配置（BOARD={board_name}）"),
+        shell_task(cfg_label, configure_cmd, cwd=cwd, detail=f"hpm_sdk CMake 配置（BOARD={board_name}, HPM_BUILD_TYPE={build_type}）"),
         shell_task(
             build_label,
-            ps_build_command(f"cmake --build {build_dir_rel}", elf_rel_path, "HPM 编译", size_unit="KB"),
+            ps_build_command(build_cmd, elf_rel_path, "HPM 编译", size_unit="KB"),
             cwd=cwd,
             group={"kind": "build", "isDefault": True},
             problem_matcher=["$gcc"],
-            detail="HPM 增量编译",
+            detail=f"HPM 增量编译（{build_type}）",
         ),
         {
             "label": flash_label,
@@ -323,7 +434,7 @@ def generate_hpm_vscode_project_config(
         },
     ]
     launch_cfg = {
-        "name": f"Debug {layout.project_dir.name} {chip_key} (CDT GDB + HPM OpenOCD)",
+        "name": f"Debug {layout.project_dir.name} {board_name} (CDT GDB + HPM OpenOCD)",
         "type": "gdbtarget",
         "request": "launch",
         "program": layout.in_project(elf_rel_path),
@@ -339,7 +450,14 @@ def generate_hpm_vscode_project_config(
     }
     merge_vscode_tasks_file(tasks_path, new_tasks, merge_existing=merge_existing, backup_mgr=backup_mgr, backup_tag="hpm_tasks")
     merge_vscode_launch_file(launch_path, [launch_cfg], merge_existing=merge_existing, backup_mgr=backup_mgr, backup_tag="hpm_launch")
-    return {"settings": str(settings_path), "clangd": str(clangd_path), "tasks": str(tasks_path), "launch": str(launch_path)}
+    return {
+        "settings": str(settings_path),
+        "clangd": str(clangd_path),
+        "tasks": str(tasks_path),
+        "launch": str(launch_path),
+        "board": board_name,
+        "build_type": build_type,
+    }
 
 
 # ----------------------------------------------------------------------
@@ -670,9 +788,9 @@ def generate_ses_vscode_tasks_and_launch(
     proj_dir = layout.project_dir
     local_ocd = proj_dir / "sdk_support" / "tools" / "openocd" / "openocd.exe"
     local_scripts = proj_dir / "sdk_support" / "boards" / "openocd"
-    chip_meta = HPM_CHIP_CATALOG.get(chip_key) or next(iter(HPM_CHIP_CATALOG.values()))
-    probe_cfg = HPM_PROBES.get(probe_label, "probes/cmsis_dap.cfg")
-    soc_cfg, board_cfg = chip_meta["soc_cfg"], chip_meta["board_cfg"]
+    # 老 SES 工程一般是双核/单核由 .emProject 决定，这里保留 SoC 原始 cfg（不强制切单核）
+    tgt = resolve_hpm_target(sdk, chip_key, probe_label, single_core=False)
+    probe_cfg, soc_cfg, board_cfg = tgt.ocd.probe_cfg, tgt.ocd.soc_cfg, tgt.ocd.board_cfg
 
     if local_ocd.is_file() and local_scripts.is_dir():
         ocd_exe = f"{cwd}/sdk_support/tools/openocd/openocd.exe"

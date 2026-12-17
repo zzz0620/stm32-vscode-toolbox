@@ -186,7 +186,9 @@ class FlowLayout(QLayout):
         eff = rect.adjusted(m.left(), m.top(), -m.right(), -m.bottom())
         x, y, line_h = eff.x(), eff.y(), 0
         for it in self._items:
-            if it.widget() is not None and not it.widget().isVisible() and not test_only:
+            # 用 isHidden() 而不是 isVisible()：窗口首次 show() 时布局先于子控件显示执行，
+            # 此刻按钮的 isVisible() 仍为 False，若据此跳过，按钮会停在默认 640x480 几何上被父容器裁掉。
+            if it.widget() is not None and it.widget().isHidden():
                 continue
             hint = it.sizeHint()
             next_x = x + hint.width() + self._spacing

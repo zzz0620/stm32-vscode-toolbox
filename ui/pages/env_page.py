@@ -166,7 +166,13 @@ class EnvPage(BasePage):
                 v.setText("体检失败，见日志")
             self.warn("体检失败", f"{type(exc).__name__}: {exc}")
 
-        self.run_task("env_scan", "环境与硬件体检", lambda c: scan_environment(cancel=c.cancel), _done, [self.btn_rescan], _err)
+        if self.run_task("env_scan", "环境与硬件体检", lambda c: scan_environment(cancel=c.cancel), _done, [self.btn_rescan], _err):
+            # 让用户看到确实在重新检测，而不是旧结果原样不动
+            for card, k, v in self._cards:
+                card.setStyleSheet("QFrame { background-color: #F6F8FA; border: 1px solid #D0D7DE; border-radius: 4px; }")
+                k.setStyleSheet("font-weight: 600; color: #24292F; border: none; background: transparent;")
+                k.setText(k.text().split("] ", 1)[-1])
+                v.setText("体检中...")
 
     def _render(self, report: EnvironmentReport) -> None:
         styles = {
@@ -213,6 +219,9 @@ class EnvPage(BasePage):
             it_status = QTableWidgetItem(st_text.get(tool.status, tool.status))
             set_status_item(it_status, tool.status)
             notes = list(tool.issues)
+            set_cand = tool.settings_candidate()
+            if notes and set_cand is not None and set_cand.status == "ok":
+                notes.append(f"VS Code 已指定 {set_cand.path}，插件与工具箱任务使用它，以上问题只影响命令行")
             if not notes and tool.candidates:
                 active = next((c for c in tool.candidates if c.active), tool.candidates[0])
                 notes.append(active.note or f"来源：{active.source}")
