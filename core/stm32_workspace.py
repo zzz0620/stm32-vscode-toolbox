@@ -11,6 +11,7 @@ from typing import Iterable, Optional
 from core.backup import BackupManager
 from core.cmake_ops import iter_project_files, read_build_presets
 from core.elf_audit import inspect_h7_linker_script, pick_linker_script
+from core.keybind import compound_flash_task
 from core.vscode_workspace import (
     ARM_GCC_ONLY_FLAGS,
     CLANGD_BASE_ARGS,
@@ -346,6 +347,8 @@ def generate_vscode_tasks_and_launch(
         ),
         _flash_task(flash_dap_label, "interface/cmsis-dap.cfg"),
         _flash_task(flash_st_label, "interface/stlink.cfg"),
+        # 快捷键「编译并烧录」统一调用这个同名任务（HPM 工程里也有），指向默认下载器的烧录任务
+        compound_flash_task(flash_st_label if probe_type.lower().startswith("stlink") else flash_dap_label, prefix),
     ]
 
     def _launch(label: str, iface: str) -> dict:

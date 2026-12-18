@@ -22,6 +22,7 @@ from core.hpm_board import (
     resolve_openocd_cfg,
 )
 from core.jsonc import write_json_atomic
+from core.keybind import compound_flash_task
 from core.paths import hpm_sdk_search_roots, segger_search_roots
 from core.vscode_workspace import (
     CLANGD_BASE_ARGS,
@@ -295,8 +296,12 @@ def generate_hpm_vscode_project_config(
     build_type: str = "",
     cmake_build_type: str = "debug",
     single_core: bool = True,
+    secondary_core_dir: Optional[Path | str] = None,
 ) -> dict[str, str]:
     """为 HPM CMake 工程生成/合并 .vscode/{settings,tasks,launch}.json 与 .clangd。
+
+    - secondary_core_dir：双核工程的 core1 子工程目录；会额外生成「core1: Build」任务（编译后更新 sec_core_img.c），
+      并使用 dual-core 的 OpenOCD 脚本；
 
     - chip_key：SDK 板卡（HpmBoard 或板卡名），也兼容旧版 HPM_CHIP_CATALOG 的键；
     - build_type：HPM_BUILD_TYPE（ram / flash_xip / flash_sdram_xip ...）；为空时按 SDK 默认规则选择。
@@ -308,6 +313,15 @@ def generate_hpm_vscode_project_config(
     app_yaml = layout.project_dir / "app.yaml"
     if single_core and app_yaml.is_file() and isinstance(_load_yaml(app_yaml).get("linked_project"), dict):
         single_core = False  # 双核例程（core0 自动构建 core1）必须用 dual-core 脚本
+    if secondary_core_dir is None:
+        # 已有的双核工程（SES 转换生成的 core1/ 子工程）：重新生成配置时自动识别
+        for cand in (layout.project_dir / "core1", layout.project_dir / "core1_cmake"):
+            cm = cand / "CMakeLists.txt"
+            if cm.is_file() and "sec_core_img" in cm.read_text(encoding="utf-8", errors="ignore"):
+                secondary_core_dir = cand
+                break
+    if secondary_core_dir is not None:
+        single_core = False
     target = resolve_hpm_target(sdk, chip_key, probe_label, single_core=single_core)
     board_name = target.board_name
     probe_cfg, soc_cfg, board_cfg = target.ocd.probe_cfg, target.ocd.soc_cfg, target.ocd.board_cfg
@@ -316,6 +330,11 @@ def generate_hpm_vscode_project_config(
     if cmake_build_type not in ("debug", "release"):
         raise ValueError("cmake_build_type 只能是 debug 或 release")
     custom_board_dir = target.board.board_dir if target.board is not None and target.board.custom else ""
+    if custom_board_dir:
+        # 工程自带同名板卡目录（新建工程时复制进来的）时以工程里的为准，不指向本机板卡方案库
+        own = layout.project_dir / "boards" / target.board_name
+        if (own / f"{target.board_name}.yaml").is_file():
+            custom_board_dir = str(own)
 
     if portable_mode:
         sdk_base = "${config:embedded.hpmSdkBase}"
@@ -338,7 +357,13 @@ def generate_hpm_vscode_project_config(
     # hpm_sdk 的 CMake 脚本要调用带 PyYAML 的 Python：优先用 sdk_env 自带的 tools/python3（与官方 start_cmd 一致），
     # 否则会落到系统 Python，队友电脑上没装 PyYAML 就会配置失败
     sdk_python = f"{sdk_base}/../tools/python3" if portable_mode else to_posix(str(Path(sdk.root_dir) / "tools" / "python3"))
-    cmake_env = {**cmake_env, "PATH": f"{sdk_python};${{env:PATH}}"}
+    # 双核工程编译 core0 时，hpm_sdk 会用 shell 调用「cmake -GNinja」编译 core1：把 sdk_env 自带的 ninja / cmake 也放进 PATH
+    if portable_mode:
+        sdk_tools_path = f"{sdk_base}/../tools/ninja;{sdk_base}/../tools/cmake/bin;"
+    else:
+        root = Path(sdk.root_dir) / "tools"
+        sdk_tools_path = "".join(to_posix(str(d)) + ";" for d in (root / "ninja", root / "cmake" / "bin") if d.is_dir())
+    cmake_env = {**cmake_env, "PATH": f"{sdk_python};{sdk_tools_path}${{env:PATH}}"}
 
     settings_path = layout.vscode_dir / "settings.json"
     tasks_path = layout.vscode_dir / "tasks.json"
@@ -352,7 +377,14 @@ def generate_hpm_vscode_project_config(
         "CMAKE_BUILD_TYPE": cmake_build_type,
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
     }
-    board_search = _ws_path(layout, str(Path(custom_board_dir).parent)) if custom_board_dir else ""
+    board_search = ""
+    if custom_board_dir:
+        in_project = Path(custom_board_dir).resolve().parent == (layout.project_dir / "boards").resolve()
+        cm = layout.project_dir / "CMakeLists.txt"
+        sets_itself = in_project and cm.is_file() and "BOARD_SEARCH_PATH" in cm.read_text(encoding="utf-8", errors="ignore")
+        # 工程自带 boards/ 且 CMakeLists 已设置 BOARD_SEARCH_PATH 时不再从命令行传，CMake Tools 与命令行行为一致
+        if not sets_itself:
+            board_search = _ws_path(layout, str(Path(custom_board_dir).parent))
     if board_search:
         cfg_settings["BOARD_SEARCH_PATH"] = board_search
     settings_patch: dict = {
@@ -401,7 +433,7 @@ def generate_hpm_vscode_project_config(
     env_prefix = (
         f"$env:HPM_SDK_BASE = {ps_quote(sdk_base)}; "
         f"$env:GNURISCV_TOOLCHAIN_PATH = {ps_quote(tc_dir)}; "
-        f"$env:PATH = {ps_quote(sdk_python + ';')} + $env:PATH; "
+        f"$env:PATH = {ps_quote(sdk_python + ';' + sdk_tools_path)} + $env:PATH; "
     )
     configure_core = f"cmake -G Ninja {' '.join(ps_quote(d) for d in cmake_defs)} -B {build_dir_rel} -S ."
     configure_cmd = env_prefix + configure_core
@@ -432,12 +464,36 @@ def generate_hpm_vscode_project_config(
             "problemMatcher": [],
             "detail": "[stm32-toolbox] HPM OpenOCD 烧录",
         },
+        compound_flash_task(flash_label, prefix),
     ]
+    if secondary_core_dir is not None:
+        c1 = Path(secondary_core_dir).resolve()
+        c1_cwd = _ws_path(layout, str(c1))
+        c1_defs = [d for d in cmake_defs if not d.startswith(("-DHPM_BUILD_TYPE=", "-DCMAKE_BUILD_TYPE="))]
+        if custom_board_dir and not board_search:
+            c1_defs.append(f"-DBOARD_SEARCH_PATH={to_posix(str(Path(custom_board_dir).parent.resolve()))}")
+        c1_cfg = f"cmake -G Ninja {' '.join(ps_quote(d) for d in c1_defs)} -B build -S ."
+        c1_build = (
+            env_prefix
+            + f"if (-not (Test-Path -LiteralPath 'build/build.ninja')) {{ {c1_cfg}; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }} }}; "
+            + "cmake --build build"
+        )
+        new_tasks.append(
+            shell_task(
+                f"{prefix}core1: Build (更新 sec_core_img.c)",
+                ps_build_command(c1_build, "build/output/demo.elf", "core1 编译", size_unit="KB"),
+                cwd=c1_cwd,
+                problem_matcher=["$gcc"],
+                detail="编译第二核工程，成功后自动重新生成 core0 使用的 sec_core_img.c；之后再编译 core0",
+            )
+        )
     launch_cfg = {
         "name": f"Debug {layout.project_dir.name} {board_name} (CDT GDB + HPM OpenOCD)",
         "type": "gdbtarget",
         "request": "launch",
         "program": layout.in_project(elf_rel_path),
+        # CDT GDB 只有设置了 imageFileName 才会下载程序（program 只加载符号）：F5 = 编译 + 烧录 + 调试
+        "imageAndSymbols": {"imageFileName": layout.in_project(elf_rel_path)},
         "gdb": gdb,
         "initCommands": ["set mem inaccessible-by-default off", "monitor reset halt"],
         "target": {
@@ -809,6 +865,7 @@ def generate_ses_vscode_tasks_and_launch(
 
     emp_name = Path(info.emproject_path).name
     build_label = f"HPM: Build {info.project_name} ({config_name})"
+    ses_flash_label = f"HPM: Flash {info.project_name} (OpenOCD)"
     rebuild_label = f"HPM: Rebuild {info.project_name} ({config_name})"
 
     def _embuild(extra: str) -> str:
@@ -832,7 +889,7 @@ def generate_ses_vscode_tasks_and_launch(
             detail="SES emBuild 全量重编",
         ),
         {
-            "label": f"HPM: Flash {info.project_name} (OpenOCD)",
+            "label": ses_flash_label,
             "type": "process",
             "command": ocd_exe,
             "args": [*ocd_args, "-c", openocd_program_cmd(info.output_elf_rel)],
@@ -842,6 +899,7 @@ def generate_ses_vscode_tasks_and_launch(
             "problemMatcher": [],
             "detail": "[stm32-toolbox] HPM OpenOCD 烧录",
         },
+        compound_flash_task(ses_flash_label, f"{info.project_name}: " if layout.is_monorepo else ""),
     ]
     new_configs = [
         {
@@ -849,6 +907,7 @@ def generate_ses_vscode_tasks_and_launch(
             "type": "gdbtarget",
             "request": "launch",
             "program": layout.in_project(info.output_elf_rel),
+            "imageAndSymbols": {"imageFileName": layout.in_project(info.output_elf_rel)},
             "gdb": gdb_exe,
             "initCommands": ["set mem inaccessible-by-default off", "monitor reset halt"],
             "target": {

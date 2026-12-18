@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Iterable, Any, Optional
 
 from core.textio import read_text_keep_newline, write_text_atomic
 
@@ -345,14 +345,55 @@ def patch_jsonc_object_text(text: str, updates: dict[str, Any], default_indent: 
     return _apply_edits(text, edits)
 
 
+def _line_tail_end(text: str, pos: int) -> int:
+    """pos 之后同一行只剩空白或 // 注释时，返回到行尾换行之后的位置；否则原样返回 pos。"""
+    nl = text.find("\n", pos)
+    seg = text[pos:] if nl == -1 else text[pos:nl]
+    if seg.strip() == "" or seg.strip().startswith("//"):
+        return len(text) if nl == -1 else nl + 1
+    return pos
+
+
+def _removal_spans(text: str, items: list[_Item], removals: list[int], close_idx: int) -> list[tuple[int, int]]:
+    """把要删除的下标按连续段分组，每段删一个区间：元素、分隔逗号和同一行的行尾注释；其它元素的注释保留。"""
+    runs: list[list[int]] = []
+    for i in sorted(r for r in removals if 0 <= r < len(items)):
+        if runs and i == runs[-1][-1] + 1:
+            runs[-1].append(i)
+        else:
+            runs.append([i])
+    spans: list[tuple[int, int]] = []
+    for run in runs:
+        first, last = items[run[0]], items[run[-1]]
+        line_start = text.rfind("\n", 0, first.start) + 1
+        own_line = text[line_start:first.start].strip() == ""
+        j = _skip_trivia(text, last.value_end)
+        if j < close_idx and text[j] == ",":  # 后面还有元素：删到分隔逗号（及其行尾注释）为止
+            start = line_start if own_line else first.start
+            spans.append((start, _line_tail_end(text, j + 1) if own_line else j + 1))
+        elif run[0] > 0:  # 删到数组末尾：去掉前一个元素后面的逗号，保留那一行的行尾注释
+            prev = items[run[0] - 1]
+            k = _skip_trivia(text, prev.value_end)
+            if text[k] != ",":
+                raise JsoncEditError("找不到分隔逗号")
+            spans.append((k, k + 1))
+            start = line_start if own_line else first.start
+            spans.append((start, _line_tail_end(text, last.value_end) if own_line else last.value_end))
+        else:
+            raise JsoncEditError("删除全部元素，改为整文件重写")
+    return spans
+
+
 def patch_jsonc_array_text(
     text: str,
     replacements: dict[int, Any],
     appends: list[Any],
     default_indent: int = 4,
+    removals: Iterable[int] = (),
 ) -> str:
-    """原位修改 JSONC 数组：按下标替换元素、在末尾追加新元素。"""
+    """原位修改 JSONC 数组：按下标替换 / 删除元素、在末尾追加新元素。"""
     unit_default = " " * default_indent
+    removals = sorted(set(removals))
     if not strip_jsonc(text).strip():
         body = json.dumps(list(appends), ensure_ascii=False, indent=default_indent)
         prefix = text.rstrip()
@@ -360,6 +401,18 @@ def patch_jsonc_array_text(
 
     open_idx, _close_idx, items = _scan_container(text, "[")
     base, member_indent, unit = _detect_indent(text, open_idx, items, unit_default)
+    if removals:
+        if appends or len(removals) >= len(items) or any(i in replacements for i in removals):
+            raise JsoncEditError("删除与追加 / 替换同时发生，改为整文件重写")
+        edits = [(s, e, "") for s, e in _removal_spans(text, items, removals, _close_idx)]
+        spans = sorted((s, e) for s, e, _ in edits)
+        if any(a[1] > b[0] for a, b in zip(spans, spans[1:])):
+            raise JsoncEditError("删除区间重叠，改为整文件重写")
+        for idx, value in replacements.items():
+            if 0 <= idx < len(items):
+                it = items[idx]
+                edits.append((it.value_start, it.value_end, _format_value(value, member_indent, unit)))
+        return _apply_edits(text, edits)
     edits: list[tuple[int, int, str]] = []
     for idx, value in replacements.items():
         if 0 <= idx < len(items):
@@ -404,18 +457,27 @@ def merge_jsonc_object_text(original: str, updates: dict[str, Any]) -> JsoncMerg
     return JsoncMergeResult(json.dumps(expected, ensure_ascii=False, indent=4) + "\n", False, had_comments)
 
 
-def merge_jsonc_array_text(original: str, replacements: dict[int, Any], appends: list[Any]) -> JsoncMergeResult:
+def merge_jsonc_array_text(
+    original: str, replacements: dict[int, Any], appends: list[Any], removals: Iterable[int] = ()
+) -> JsoncMergeResult:
     existing = parse_jsonc(original, default=[]) if original.strip() else []
     if not isinstance(existing, list):
         raise ValueError("JSON 根节点不是数组")
+    removals = set(removals)
     expected = list(existing)
     for idx, value in replacements.items():
         if 0 <= idx < len(expected):
             expected[idx] = value
+    expected = [v for i, v in enumerate(expected) if i not in removals]
     expected.extend(appends)
     had_comments = has_jsonc_extras(original)
     try:
-        new_text = patch_jsonc_array_text(original, replacements, appends)
+        if removals and appends:
+            # 先原位删除，再在结果上原位追加，两步都能保留注释
+            step = patch_jsonc_array_text(original, replacements, [], removals=removals)
+            new_text = patch_jsonc_array_text(step, {}, appends)
+        else:
+            new_text = patch_jsonc_array_text(original, replacements, appends, removals=removals)
         if parse_jsonc(new_text, default=[]) == expected:
             return JsoncMergeResult(new_text, True, had_comments)
     except (JsoncEditError, ValueError):
@@ -441,11 +503,13 @@ def merge_jsonc_object_file(path: Path | str, updates: dict[str, Any]) -> JsoncM
     return result
 
 
-def merge_jsonc_array_file(path: Path | str, replacements: dict[int, Any], appends: list[Any]) -> JsoncMergeResult:
-    """把替换与追加写入 JSONC 数组文件，尽可能保留注释与排版。"""
+def merge_jsonc_array_file(
+    path: Path | str, replacements: dict[int, Any], appends: list[Any], removals: Iterable[int] = ()
+) -> JsoncMergeResult:
+    """把替换、删除与追加写入 JSONC 数组文件，尽可能保留注释与排版。"""
     p = Path(path)
     original, newline = _read_original(p)
-    result = merge_jsonc_array_text(original, replacements, appends)
+    result = merge_jsonc_array_text(original, replacements, appends, removals)
     write_text_atomic(p, result.text, newline=newline)
     return result
 

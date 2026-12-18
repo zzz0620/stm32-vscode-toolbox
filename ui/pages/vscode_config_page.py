@@ -5,11 +5,14 @@ from __future__ import annotations
 from dataclasses import asdict
 
 from PySide6.QtCore import QTimer
+from PySide6.QtGui import QKeySequence
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QFileDialog,
     QFormLayout,
+    QGridLayout,
+    QKeySequenceEdit,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -24,16 +27,18 @@ from core.vscode_config import (
     SettingsOptions,
     TeamPreset,
     ToolchainPathHints,
-    apply_keil_keybindings,
     apply_vscode_settings,
     export_team_preset,
     import_team_preset,
-    inspect_keybindings_status,
     inspect_settings_status,
     preview_settings_changes,
 )
+from core.keybind import ACTIONS, apply_keys, current_keys, display_key, extension_keybindings, find_conflicts, qt_to_vscode, status_lines, vscode_to_qt
 from ui.app_state import TOOL_PATH_FIELDS
 from ui.common import MONO_STYLE, AppContext, BasePage, button_row, group, hint_label, title_label, wrap_scroll
+
+_qt_seq = vscode_to_qt
+
 
 _PATH_ROWS = [
     ("clangd", "clangd.path：", ""),
@@ -112,19 +117,52 @@ class VSCodeConfigPage(BasePage):
         pl.addWidget(self.txt_preview)
         layout.addWidget(preview_box)
 
-        kb_box = group("Keil 肌肉记忆快捷键（keybindings.json，不覆盖已有冲突绑定）")
-        kf = QFormLayout(kb_box)
-        kf.addRow(hint_label("按 F7 编译、按 F8 编译后通过所选下载器烧录复位。"))
-        self.lbl_kb = hint_label("当前绑定状态：待检测")
+        kb_box = group("统一快捷键（STM32 与 HPM 工程通用，可改键，自动检查冲突）")
+        kv = QVBoxLayout(kb_box)
+        kv.addWidget(
+            hint_label(
+                "三个功能对所有工具箱生成的工程都有效：编译 = 运行默认编译任务；编译并烧录 = 运行工程里的「编译并烧录」任务"
+                "（STM32 用下面选的下载器，HPM 用板卡配置的下载器）；编译 + 烧录 + 调试 = 开始调试（先编译，连接后下载程序）。"
+                "点按键框后直接按下想用的组合键。"
+            )
+        )
+        kg = QGridLayout()
+        self.key_edits: dict[str, QKeySequenceEdit] = {}
+        self.key_status: dict[str, QLabel] = {}
+        for row, (name, act) in enumerate(ACTIONS.items()):
+            ed = QKeySequenceEdit()
+            ed.setMaximumSequenceLength(1)
+            ed.editingFinished.connect(self._check_keys)
+            btn = QPushButton("默认")
+            btn.setToolTip(f"恢复为 {display_key(act.default_key)}")
+            btn.clicked.connect(lambda _c=False, n=name: self._set_key(n, ACTIONS[n].default_key))
+            st = hint_label("")
+            kg.addWidget(QLabel(f"{act.title}："), row * 2, 0)
+            kg.addWidget(ed, row * 2, 1)
+            kg.addWidget(btn, row * 2, 2)
+            kg.addWidget(st, row * 2 + 1, 1, 1, 2)
+            self.key_edits[name] = ed
+            self.key_status[name] = st
+        kg.setColumnStretch(1, 1)
+        kv.addLayout(kg)
+        prow = QHBoxLayout()
+        prow.addWidget(QLabel("STM32「编译并烧录」默认下载器："))
         self.cb_probe = QComboBox()
         self.cb_probe.addItems(["DAP-Link", "ST-Link"])
-        self.btn_keys = QPushButton("一键绑定 F7 编译 / F8 编译并烧录")
+        prow.addWidget(self.cb_probe)
+        prow.addStretch()
+        kv.addLayout(prow)
+        self.lbl_kb = hint_label("当前绑定状态：待检测")
+        kv.addWidget(self.lbl_kb)
+        self.btn_keys = QPushButton("应用快捷键（写入 keybindings.json，自动备份）")
         self.btn_keys.setObjectName("PrimaryBtn")
         self.btn_keys.clicked.connect(self._apply_keys)
-        kf.addRow("当前状态：", self.lbl_kb)
-        kf.addRow("F8 默认下载器：", self.cb_probe)
-        kf.addRow("", button_row(self.btn_keys))
+        btn_def = QPushButton("全部恢复默认（F7 / F8 / F5）")
+        btn_def.clicked.connect(lambda: [self._set_key(n, a.default_key) for n, a in ACTIONS.items()])
+        kv.addWidget(button_row(self.btn_keys, btn_def))
+        kv.addWidget(hint_label("已有工程需要在工程页重新「生成 VS Code 配置」一次，才会有「编译并烧录」任务和 HPM 调试时下载程序。"))
         layout.addWidget(kb_box)
+        self._keys_loaded = False
 
         preset_box = group("战队标准预设（导入 / 导出 .json，不含任何密钥）")
         pv = QVBoxLayout(preset_box)
@@ -203,8 +241,15 @@ class VSCodeConfigPage(BasePage):
                 lbl.setStyleSheet(f"font-size: 8.5pt; font-weight: 600; color: {colors.get(st, '#57606A')};")
                 lbl.setText(f"[{label}]")
         self.txt_preview.setPlainText("\n".join(preview_settings_changes(vc.settings_json, self._options(), hints)))
-        kb = inspect_keybindings_status(vc.keybindings_json)
-        self.lbl_kb.setText(f"{kb.get('f7', '')}\n{kb.get('f8', '')}")
+        self.lbl_kb.setText("当前 keybindings.json：" + "；".join(status_lines(vc.keybindings_json)))
+        if not self._keys_loaded:
+            cur = current_keys(vc.keybindings_json)
+            for n, ed in self.key_edits.items():
+                ed.blockSignals(True)
+                ed.setKeySequence(QKeySequence(_qt_seq(cur.get(n) or ACTIONS[n].default_key)))
+                ed.blockSignals(False)
+            self._keys_loaded = True
+            self._check_keys()
 
     def _apply_settings(self) -> None:
         self._commit_all_paths()
@@ -230,23 +275,75 @@ class VSCodeConfigPage(BasePage):
         tail = "原有注释与排版已保留。" if kept else "注意：原文件结构特殊，已整文件重写，注释未能保留（原文件在快照中）。"
         self.info("配置成功", f"已写入 {vc.settings_json}\n快照：{snap_id}\n更新键数：{len(keys)}\n{tail}")
 
+    # ------------------------------------------------------------------
+    # 快捷键
+    def _set_key(self, name: str, key: str) -> None:
+        self.key_edits[name].setKeySequence(QKeySequence(_qt_seq(key)))
+        self._check_keys()
+
+    def _chosen_keys(self) -> dict[str, str]:
+        return {n: qt_to_vscode(ed.keySequence().toString(QKeySequence.SequenceFormat.PortableText)) for n, ed in self.key_edits.items()}
+
+    def _check_keys(self) -> bool:
+        """逐项检查冲突并显示；返回是否全部可用（只有可覆盖的冲突也算可用）。"""
+        vc = self.state.vscode()
+        keys = self._chosen_keys()
+        ext = extension_keybindings(vc.extensions_dir)
+        ok_all = True
+        for n, k in keys.items():
+            lbl = self.key_status[n]
+            if not k:
+                lbl.setText("✘ 请按下一个按键")
+                lbl.setStyleSheet("color: #CF222E;")
+                ok_all = False
+                continue
+            try:
+                cs = find_conflicts(k, n, vc.keybindings_json, "", keys, ext)
+            except ValueError as exc:
+                lbl.setText(f"✘ {exc}")
+                lbl.setStyleSheet("color: #CF222E;")
+                ok_all = False
+                continue
+            blocks = [c for c in cs if c.level == "block"]
+            if blocks:
+                ok_all = False
+                lbl.setText("不能使用：" + "；".join(c.text for c in blocks))
+                lbl.setStyleSheet("color: #CF222E;")
+            elif cs:
+                lbl.setText("可用，会覆盖：" + "；".join(c.text for c in cs))
+                lbl.setStyleSheet("color: #9A6700;")
+            else:
+                builtin = " VS Code 自带，无需写入" if k == ACTIONS[n].builtin_key else ""
+                lbl.setText(f"✔ {display_key(k)} 没有冲突{builtin}")
+                lbl.setStyleSheet("color: #1A7F37;")
+        return ok_all
+
     def _apply_keys(self) -> None:
         vc = self.state.vscode()
-        probe = "stlink" if self.cb_probe.currentText() == "ST-Link" else "cmsis-dap"
-        if not self.ask("确认修改 keybindings.json", f"将在 {vc.keybindings_json} 中绑定 F7 / F8（已有冲突绑定会保留不动），写入前自动备份。继续？"):
+        keys = self._chosen_keys()
+        if not self._check_keys():
+            self.warn("快捷键有冲突", "请先把标红的按键换成别的组合。")
+            return
+        ext = extension_keybindings(vc.extensions_dir)
+        overrides = []
+        for n, k in keys.items():
+            overrides += [f"{ACTIONS[n].title}（{display_key(k)}）{c.text}" for c in find_conflicts(k, n, vc.keybindings_json, "", keys, ext) if c.level == "override"]
+        summary = "\n".join(f"{ACTIONS[n].title}：{display_key(k)}" for n, k in keys.items())
+        warn = ("\n\n这些键原来的功能会被覆盖：\n" + "\n".join(overrides)) if overrides else ""
+        if not self.ask("确认修改 keybindings.json", f"将在 {vc.keybindings_json} 中设置：\n\n{summary}{warn}\n\n工具箱以前写的同类绑定会先移除；写入前自动备份。继续？"):
             return
         try:
-            snap_id, applied, conflicts, kept = apply_keil_keybindings(vc.keybindings_json, probe, self.backup_mgr)
+            snap_id, msgs, kept = apply_keys(vc.keybindings_json, keys, self.backup_mgr, vc.extensions_dir)
         except Exception as exc:
             self.log(f"[ERROR] 写入 keybindings.json 失败：{type(exc).__name__}: {exc}")
             self.warn("写入失败", str(exc))
             return
-        for msg in applied + conflicts:
+        for msg in msgs:
             self.log(f"快捷键：{msg}")
         self.files_changed()
         self.refresh_preview()
         extra = "" if kept else "\n注意：原文件结构特殊，已整文件重写，注释未能保留。"
-        self.info("快捷键配置结果", f"快照：{snap_id}\n\n" + "\n".join(applied + conflicts) + extra)
+        self.info("快捷键已更新", f"快照：{snap_id}\n\n" + "\n".join(msgs) + extra + "\n\nVS Code 会自动加载，无需重启。")
 
     def _export_preset(self) -> None:
         default = self.documents_dir() / f"{self.ed_preset.text().strip() or 'team_preset'}.json"

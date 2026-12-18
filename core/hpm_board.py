@@ -251,6 +251,14 @@ def _unify_target(name: str) -> str:
     return n
 
 
+def _board_inits_ext_ram(board: HpmBoard) -> bool:
+    p = Path(board.board_dir) / "board.c"
+    try:
+        return "_init_ext_ram" in p.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+
+
 def available_build_types(
     board: HpmBoard,
     rules: BuildTypeRules,
@@ -268,6 +276,8 @@ def available_build_types(
         need_ram = _str_list(req.get("on-board-ram"))
         if need_ram and board.on_board_ram not in need_ram:
             continue
+        if need_ram and board.custom and not _board_inits_ext_ram(board):
+            continue  # 板卡 board.c 没有实现 _init_ext_ram（启动代码要调用它），选了会链接失败
         need_feat = _str_list(req.get("feature"))
         if need_feat and not all(f in feats for f in need_feat):
             continue

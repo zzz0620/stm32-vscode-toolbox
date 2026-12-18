@@ -541,7 +541,8 @@ class TestWorkspaceGeneration(unittest.TestCase):
             self.assertIn("program {build/Debug/demo.elf} verify reset exit", flash["args"])
             # 再次生成保持幂等
             generate_vscode_tasks_and_launch(proj, "demo", r"X:\o\openocd.exe", "target/stm32f4x.cfg", backup_mgr=mgr)
-            self.assertEqual(len(parse_jsonc(t.read_text(encoding="utf-8"))["tasks"]), 5)
+            # 用户任务 + Build / Rebuild / 两个 Flash + 「编译并烧录」
+            self.assertEqual(len(parse_jsonc(t.read_text(encoding="utf-8"))["tasks"]), 6)
             with self.assertRaises(ValueError):
                 generate_vscode_tasks_and_launch(proj, "demo", "", "", backup_mgr=mgr)
 
@@ -1097,6 +1098,316 @@ class TestHpmBoardsAndBuildType(unittest.TestCase):
             files = generate_hpm_vscode_project_config(proj, sdk, big)
             flash = next(t for t in parse_jsonc(Path(files["tasks"]).read_text(encoding="utf-8"))["tasks"] if "Flash" in t["label"])
             self.assertIn("soc/hpmbig-dual-core.cfg", flash["args"])
+
+
+class TestHpmPinsAndProjectFlow(unittest.TestCase):
+    """引脚文件 → pinmux.c、板卡方案导入、新建工程（板卡复制 + 中间件 + 战队模板）。"""
+
+    def _fake_soc(self, sdk: Path) -> None:
+        d = sdk / "soc" / "HPMB" / "HPMBIG"
+        (d / "hpm_iomux.h").write_text(
+            "#define IOC_PB15_FUNC_CTL_CAN0_TXD 7\n#define IOC_PB17_FUNC_CTL_CAN0_RXD 7\n"
+            "#define IOC_PD27_FUNC_CTL_SPI0_SCLK 5\n#define IOC_PD26_FUNC_CTL_SPI0_MISO 5\n#define IOC_PD22_FUNC_CTL_SPI0_CSN 5\n"
+            "#define IOC_PA05_FUNC_CTL_I2C0_SDA 3\n#define IOC_PA06_FUNC_CTL_I2C0_SCL 3\n#define IOC_PC01_FUNC_CTL_PWM0_P_0 16\n"
+            "#define IOC_PZ04_FUNC_CTL_UART0_TXD 2\n#define BIOC_PZ04_FUNC_CTL_SOC_PZ_04 3\n",
+            encoding="utf-8",
+        )
+        (d / "hpm_soc_ip.h").write_text(
+            "#define HPM_CAN0 ((CAN_Type *) 1)\n#define HPM_SPI0 ((SPI_Type *) 1)\n#define HPM_I2C0 ((I2C_Type *) 1)\n"
+            "#define HPM_PWM0 ((PWM_Type *) 1)\n#define HPM_UART0 ((UART_Type *) 1)\n#define HPM_BIOC ((IOC_Type *) 1)\n",
+            encoding="utf-8",
+        )
+
+    def _board(self, root: Path) -> Path:
+        b = root / "teamboard"
+        b.mkdir(parents=True)
+        (b / "board.h").write_text('#include "pinmux.h"\n#define BOARD_CONSOLE_BASE HPM_UART0\n', encoding="utf-8")
+        (b / "board.c").write_text('#include "board.h"\nvoid board_init(void) { init_led_pins(); }\n', encoding="utf-8")
+        (b / "pinmux.h").write_text(
+            '#include "board.h"\n#define SPI0_SCLK IOC_PAD_PD27\n#define LED_R IOC_PAD_PA03\n'
+            "void init_spi_pins(SPI_Type *ptr);\nvoid init_led_pins(void);\n",
+            encoding="utf-8",
+        )
+        (b / "pinmux.c").write_text(
+            '#include "pinmux.h"\n'
+            "void init_spi_pins(SPI_Type *ptr)\n{\n    if (ptr == HPM_SPI0)\n    {\n"
+            "        // HPM_IOC->PAD[IOC_PAD_PD22].FUNC_CTL = IOC_PD22_FUNC_CTL_SPI0_CSN;\n"
+            "        HPM_IOC->PAD[SPI0_SCLK].FUNC_CTL = IOC_PD27_FUNC_CTL_SPI0_SCLK | IOC_PAD_FUNC_CTL_LOOP_BACK_SET(1);\n"
+            "        HPM_IOC->PAD[SPI0_SCLK].PAD_CTL = IOC_PAD_PAD_CTL_DS_SET(6);\n    }\n}\n\n"
+            "/* LED { 不由引脚文件生成 } */\nvoid init_led_pins(void)\n{\n    HPM_IOC->PAD[LED_R].FUNC_CTL = 0; /* } */\n}\n",
+            encoding="utf-8",
+        )
+        return b
+
+    def test_signal_formats(self) -> None:
+        from core.hpm_pinmux import _split_signal
+
+        for raw, want in (
+            ("I2C.I2C0.SDA", ("I2C", "I2C0", "I2C0_SDA")),
+            ("PWM.PWM0.P[0]", ("PWM", "PWM0", "PWM0_P_0")),
+            ("GPIO.GPIO.A[00]", ("GPIO", "GPIO", "GPIO_A_00")),
+            ("MCAN3.D.RXD", ("MCAN", "MCAN3", "MCAN3_RXD")),
+            ("SPI1.A.CS[1]", ("SPI", "SPI1", "SPI1_CS_1")),
+            ("GPIO.A.E[30]", ("GPIO", "GPIO", "GPIO_E_30")),
+            ("UART13.A.TXD", ("UART", "UART13", "UART13_TXD")),
+        ):
+            self.assertEqual(_split_signal(raw), want, raw)
+
+    def test_generate_pinmux_keeps_handwritten_parts(self) -> None:
+        from core.hpm_pinmux import generate_pinmux, parse_hpmpc
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sdk = _make_fake_hpm_sdk(root / "env")
+            self._fake_soc(Path(sdk.hpm_sdk_base))
+            b = self._board(root)
+            hp = root / "pins.hpmpc"
+            hp.write_text(json.dumps({
+                "socName": "HPMBIG", "packageName": "BGA", "selectFunctionName": "init_pins",
+                "functions": {"init_pins": {"selectPins": {
+                    "PB15": {"signal": "CAN.CAN0.TXD"}, "PB17": {"signal": "CAN.CAN0.RXD"},
+                    "PD22": {"signal": "SPI.SPI0.CSN"}, "PD27": {"signal": "SPI.SPI0.SCLK"},
+                    "PA05": {"signal": "I2C.I2C0.SDA"}, "PA06": {"signal": "I2C.I2C0.SCL"},
+                    "PZ04": {"signal": "UART.UART0.TXD"}, "PA03": {"signal": "GPIO.GPIO.A[03]"},
+                }}},
+                "userLabels": {"PB15": "CAN0_TXD", "PA03": "LED_R"},
+            }), encoding="utf-8")
+            r = generate_pinmux(parse_hpmpc(hp), b, sdk.hpm_sdk_base, "HPMBIG")
+            c = r.pinmux_c
+            self.assertEqual(r.generated_functions, ["init_can_pins", "init_uart_pins", "init_spi_pins", "init_i2c_pins"])
+            self.assertIn("init_led_pins", r.kept_functions)
+            self.assertIn("HPM_IOC->PAD[LED_R].FUNC_CTL = 0; /* } */", c)  # 注释里的大括号不影响截取
+            self.assertIn("// HPM_IOC->PAD[IOC_PAD_PD22].FUNC_CTL = IOC_PD22_FUNC_CTL_SPI0_CSN;", c)  # 注释掉的片选保持
+            self.assertIn("IOC_PD27_FUNC_CTL_SPI0_SCLK | IOC_PAD_FUNC_CTL_LOOP_BACK_SET(1);", c)  # 手改标志保留
+            self.assertIn("HPM_IOC->PAD[SPI0_SCLK].PAD_CTL = IOC_PAD_PAD_CTL_DS_SET(6);", c)
+            self.assertIn("HPM_IOC->PAD[CAN0_TXD].FUNC_CTL = IOC_PB15_FUNC_CTL_CAN0_TXD;", c)
+            self.assertIn("IOC_PA06_FUNC_CTL_I2C0_SCL | IOC_PAD_FUNC_CTL_LOOP_BACK_MASK", c)
+            self.assertIn("HPM_BIOC->PAD[IOC_PAD_PZ04].FUNC_CTL = BIOC_PZ04_FUNC_CTL_SOC_PZ_04;", c)
+            self.assertNotIn("while (1)", c)
+            self.assertIn("#define CAN0_TXD IOC_PAD_PB15", r.pinmux_h)
+            self.assertIn("#define LED_R IOC_PAD_PA03", r.pinmux_h)
+            self.assertIn("void init_can_pins(CAN_Type *ptr);", r.pinmux_h)
+            # SDK 里没有的引脚功能直接报错，不生成编不过的代码
+            bad = json.loads(hp.read_text(encoding="utf-8"))
+            bad["functions"]["init_pins"]["selectPins"]["PA05"] = {"signal": "I2C.I2C0.SCL"}
+            hp.write_text(json.dumps(bad), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                generate_pinmux(parse_hpmpc(hp), b, sdk.hpm_sdk_base, "HPMBIG")
+            with self.assertRaises(ValueError):
+                generate_pinmux(parse_hpmpc(root / "pins.hpmpc"), b, sdk.hpm_sdk_base, "HPM5361")
+
+    def test_board_import_and_project_flow(self) -> None:
+        import core.hpm_board_lib as L
+        from core.hpm_project import create_project, plan_team_template
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sdk = _make_fake_hpm_sdk(root / "env")
+            b = self._board(root / "src")
+            (b / "hpm.hpmpc").write_text(json.dumps({"socName": "HPMBIG", "functions": {"init_pins": {"selectPins": {}}}}), encoding="utf-8")
+            cfg = Path(sdk.hpm_sdk_base) / "samples/rtos/freertos/freertos_hello/src"
+            cfg.mkdir(parents=True)
+            (cfg / "FreeRTOSConfig.h").write_text("#define configTOTAL_HEAP_SIZE 8192\n", encoding="utf-8")
+            lib_root = root / "lib"
+            res = L.import_board_dir(b, sdk.hpm_sdk_base, name="wpie_big", dest_root=lib_root)
+            d = Path(res.board.board_dir)
+            for f in ("wpie_big.yaml", "CMakeLists.txt", "pinmux.c", "hpm.hpmpc"):
+                self.assertTrue((d / f).is_file(), f)
+            self.assertEqual(res.board.soc, "HPMBIG")
+            self.assertTrue(any("补齐" in n for n in res.notes))
+            with self.assertRaises(FileExistsError):
+                L.import_board_dir(b, sdk.hpm_sdk_base, name="wpie_big", dest_root=lib_root)
+            with self.assertRaises(ValueError):
+                L.validate_board_name("1bad")
+            found = L.find_board_dirs(root / "src")
+            self.assertEqual([c.name for c in found], ["teamboard"])
+
+            out = root / "out"
+            pr = create_project(sdk.hpm_sdk_base, res.board, out, "app1", source="blank", middleware=["freertos"])
+            cm = (pr.project_dir / "CMakeLists.txt").read_text(encoding="utf-8")
+            self.assertTrue((pr.project_dir / "boards" / "wpie_big" / "wpie_big.yaml").is_file())
+            self.assertLess(cm.index("set(BOARD wpie_big)"), cm.index("find_package(hpm-sdk"))
+            self.assertLess(cm.index("set(CONFIG_FREERTOS 1)"), cm.index("find_package(hpm-sdk"))
+            self.assertIn("sdk_inc(inc)", cm)
+            self.assertTrue((pr.project_dir / "inc" / "FreeRTOSConfig.h").is_file())
+            self.assertIn("vTaskStartScheduler", (pr.project_dir / "src" / "main.c").read_text(encoding="utf-8"))
+            # 战队模板：缺子模块时报错；补上库目录后复制兄弟目录
+            repo = root / "team"
+            (repo / "app").mkdir(parents=True)
+            (repo / "app" / "CMakeLists.txt").write_text(
+                "set(CONFIG_FREERTOS 1)\nfind_package(hpm-sdk REQUIRED HINTS $ENV{HPM_SDK_BASE})\nproject(x)\nsdk_app_src(../teamlib/a.c)\n", encoding="utf-8"
+            )
+            (repo / "teamlib").mkdir()  # 子模块没拉取：空目录
+            self.assertIn("teamlib", plan_team_template(repo / "app").missing)
+            other = root / "other" / "teamlib"
+            other.mkdir(parents=True)
+            (other / "a.c").write_text("int a;\n", encoding="utf-8")
+            plan = plan_team_template(repo / "app", [root / "other"])
+            self.assertEqual(plan.sibling_sources["teamlib"], other)
+            pr2 = create_project(sdk.hpm_sdk_base, res.board, out, "team1", source="template", template_dir=repo / "app", lib_dirs=[root / "other"], middleware=["freertos"])
+            self.assertTrue((out / "team1" / "teamlib" / "a.c").is_file())
+            cm2 = (pr2.project_dir / "CMakeLists.txt").read_text(encoding="utf-8")
+            self.assertEqual(cm2.count("set(CONFIG_FREERTOS 1)"), 1)  # 模板已开启的中间件不重复添加
+            with self.assertRaises(FileExistsError):
+                create_project(sdk.hpm_sdk_base, res.board, out, "team1", source="blank")
+
+
+class TestSesToCmakeConversion(unittest.TestCase):
+    """老 SES 双核工程（.emProject + 工程内 sdk_support）→ CMake 工程。"""
+
+    def _ses_repo(self, root: Path) -> Path:
+        repo = root / "team"
+        proj = repo / "fw"
+        for d in ("app/core0", "app/core1", "task", "sdk_support/boards/myboard", "sdk_support/middleware/FreeRTOS/Source",
+                  "sdk_support/middleware/cherryusb/core", "sdk_support/config"):
+            (proj / d).mkdir(parents=True, exist_ok=True)
+        (repo / "teamlib").mkdir()
+        (repo / "teamlib" / "lib.c").write_text("int lib;\n", encoding="utf-8")
+        for f, body in (("app/core0/main.c", "int main(void){return hpm_dsp_cos_f32(0.0f) > 0;}\n"), ("app/core0/sec_core_img.c", "const unsigned char sec_core_img[1];\n"),
+                        ("app/core1/main.c", "int main(void){return 0;}\n"), ("task/t.c", "int t;\n"),
+                        ("sdk_support/middleware/FreeRTOS/Source/tasks.c", ""), ("sdk_support/middleware/cherryusb/core/usbd_core.c", ""),
+                        ("sdk_support/middleware/cherryusb/core/usbd_core.h", "old api\n"), ("sdk_support/config/FreeRTOSConfig.h", ""),
+                        ("sdk_support/boards/myboard/board.c", ""), ("sdk_support/boards/myboard/board.h", ""), ("sdk_support/boards/myboard/pinmux.c", "")):
+            (proj / f).write_text(body, encoding="utf-8")
+
+        def emp(name: str, files: list[str], ld: str, defs: str, post: str = "") -> None:
+            items = "".join(f'<file file_name="{f}" />' for f in files)
+            (proj / f"{name}.emProject").write_text(
+                f'<solution Name="{name}"><configuration Name="Common" link_symbol_definitions="_flash_size=8M" />'
+                f'<project Name="{name}"><configuration Name="Common" c_preprocessor_definitions="{defs}" '
+                f'c_user_include_directories="app/{name};task;../teamlib;sdk_support/config" heap_size="0x4000" stack_size="0x2000" '
+                f'rv_architecture="rv32gc" rv_abi="ilp32d" c_additional_options="-Wall;-g" post_build_command="{post}" '
+                f'gdb_server_command_line="openocd -f $(ProjectDir)/SDK_Support/boards/openocd/probes/cmsis_dap.cfg" '
+                f'link_linker_script_file="$(ProjectDir)/SDK_Support/soc/X/toolchains/segger/{ld}.icf" />'
+                f'<folder Name="src">{items}</folder></project></solution>',
+                encoding="utf-8",
+            )
+
+        common = ["task/t.c", "../teamlib/lib.c", "sdk_support/middleware/FreeRTOS/Source/tasks.c", "sdk_support/boards/myboard/board.c"]
+        emp("core0", ["app/core0/main.c", "app/core0/sec_core_img.c", "sdk_support/middleware/cherryusb/core/usbd_core.c", *common], "flash_xip",
+            "CONFIG_FREERTOS=1;FLASH_XIP=1;HPM_EN_MATH_DSP_LIB=1;MY_DEF=2")
+        emp("core1", ["app/core1/main.c", *common], "ram_core1", "CONFIG_FREERTOS=1;BOARD_RUNNING_CORE=HPM_CORE1",
+            "python bin2c.py core1.bin sec_core_img &gt; $(ProjectDir)/App/core0/sec_core_img.c")
+        return proj
+
+    def test_plan_and_convert(self) -> None:
+        from core.hpm_project import find_ses_main_project
+        from core.hpm_ses_convert import convert_ses_project, plan_ses_project
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sdk = _make_fake_hpm_sdk(root / "env")
+            (Path(sdk.hpm_sdk_base) / "middleware/cherryusb/core").mkdir(parents=True)
+            (Path(sdk.hpm_sdk_base) / "middleware/cherryusb/core/usbd_core.h").write_text("new api\n", encoding="utf-8")
+            proj = self._ses_repo(root)
+            self.assertEqual(find_ses_main_project(proj), proj / "core0.emProject")
+            with self.assertRaises(ValueError):
+                plan_ses_project(proj / "core1.emProject", sdk.hpm_sdk_base)
+            plan = plan_ses_project(proj / "core0.emProject", sdk.hpm_sdk_base)
+            self.assertEqual(plan.core0.build_type, "flash_xip")
+            self.assertEqual(plan.core1.build_type, "sec_core_img")
+            self.assertEqual(plan.board_dir.name, "myboard")
+            self.assertIn("FreeRTOS", plan.sdk_switches)
+            self.assertIn("middleware/cherryusb", plan.vendor)  # 工程自带 CherryUSB 与 SDK 不同 → 沿用
+            self.assertEqual(plan.dsp_fallback, ["riscv_dsp_cos_f32"])
+            self.assertEqual(sorted(d.name for d in plan.copy_dirs), ["fw", "teamlib"])
+
+            out = root / "out"
+            p0, notes = convert_ses_project(plan, out)
+            cm = (p0 / "CMakeLists.txt").read_text(encoding="utf-8")
+            self.assertIn("set(CONFIG_FREERTOS 1)", cm)
+            self.assertNotIn("CONFIG_CHERRYUSB", cm)
+            self.assertIn("sdk_app_src(ses_sdk/middleware/cherryusb/core/usbd_core.c)", cm)
+            self.assertIn("sdk_app_src(../teamlib/lib.c)", cm)
+            self.assertIn("sdk_app_src(app/core0/sec_core_img.c)", cm)
+            self.assertIn("sdk_compile_definitions(-DMY_DEF=2)", cm)
+            self.assertNotIn("-DFLASH_XIP", cm)  # SDK 自己会加
+            self.assertIn("set(RV_ARCH rv32imafdc)", cm)
+            self.assertIn("set(STACK_SIZE 0x2000)", cm)
+            self.assertIn("sdk_app_src(ses_sdk/toolbox_dsp_compat.c)", cm)
+            self.assertNotIn("tasks.c", cm)  # FreeRTOS 改用 SDK
+            self.assertFalse([ln for ln in cm.splitlines() if ln.startswith("sdk_app_src") and "board.c" in ln])  # 板卡由板卡方案提供
+            self.assertTrue((p0 / "ses_sdk/config/FreeRTOSConfig.h").is_file())
+            self.assertFalse((p0 / "sdk_support").exists())
+            self.assertFalse((p0 / "app.yaml").exists())  # 不登记 linked_project：core1 编不过时不拖累 core0
+            c1 = (p0 / "core1" / "CMakeLists.txt").read_text(encoding="utf-8")
+            self.assertIn('set(HPM_BUILD_TYPE "sec_core_img")', c1)
+            self.assertIn("../app/core0/sec_core_img.c", c1)
+            self.assertNotIn("BOARD_RUNNING_CORE", c1)  # 板卡 CMakeLists 按 BUILD_FOR_SECONDARY_CORE 设置
+            self.assertTrue((out / "teamlib" / "lib.c").is_file())
+            self.assertTrue(any("第二核" in n for n in notes))
+
+
+class TestUnifiedKeybindings(unittest.TestCase):
+    """统一快捷键：编译 / 编译并烧录 / 编译+烧录+调试，可改键、查冲突、保留注释。"""
+
+    def test_conflicts_and_apply(self) -> None:
+        from core.keybind import FLASH_TASK_LABEL, apply_keys, current_keys, find_conflicts, normalize_key, validate_key_format
+
+        self.assertEqual(normalize_key("Shift+Ctrl+F5"), "ctrl+shift+f5")
+        for bad in ("a", "shift+a", "ctrl", "ctrl+k ctrl+s", ""):
+            with self.assertRaises(ValueError):
+                validate_key_format(bad)
+        with tempfile.TemporaryDirectory() as td:
+            kb = Path(td) / "keybindings.json"
+            ext = Path(td) / "ext" / "pub.myext-1.0.0"
+            ext.mkdir(parents=True)
+            (ext / "package.json").write_text(json.dumps({"displayName": "MyExt", "contributes": {"keybindings": [{"key": "f9", "command": "myext.go"}]}}), encoding="utf-8")
+            kb.write_text(
+                '// 我的快捷键\n[\n    {"key": "ctrl+alt+a", "command": "editor.action.formatDocument"}, // 格式化\n'
+                '    {"key": "f8", "command": "workbench.action.tasks.runTask", "args": "Flash (OpenOCD DAP-Link)"},\n'
+                '    {"key": "f7", "command": "workbench.action.tasks.build"}\n]\n',
+                encoding="utf-8",
+            )
+            mgr = BackupManager(Path(td) / "b")
+            levels = lambda key, act, others=None: [c.level for c in find_conflicts(key, act, kb, ext.parent, others)]  # noqa: E731
+            self.assertEqual(levels("ctrl+alt+a", "build"), ["block"])  # 用户自己的绑定
+            self.assertEqual(levels("ctrl+s", "flash"), ["block"])  # 系统常用键
+            self.assertIn("override", levels("f9", "flash"))  # VS Code 默认 + 插件
+            self.assertEqual(levels("f8", "flash"), ["override"])  # 工具箱旧绑定不算冲突，只剩 VS Code 默认
+            self.assertEqual(levels("f5", "debug"), [])  # VS Code 自带同功能键
+            self.assertEqual(levels("f7", "flash", {"build": "f7"}), ["block", "override"])  # 与另一功能重复
+
+            self.assertEqual(current_keys(kb)["flash"], "f8")  # 旧版 F8 绑定被识别
+            _, msgs, kept = apply_keys(kb, {"build": "ctrl+shift+b", "flash": "ctrl+alt+f9", "debug": "f5"}, mgr, ext.parent)
+            self.assertTrue(kept)
+            text = kb.read_text(encoding="utf-8")
+            self.assertIn("// 我的快捷键", text)
+            self.assertIn("// 格式化", text)
+            data = read_jsonc_file(kb)
+            self.assertIn({"key": "ctrl+alt+a", "command": "editor.action.formatDocument"}, data)
+            self.assertFalse([x for x in data if x.get("key") in ("f7", "f8")])  # 旧绑定已移除
+            self.assertIn({"key": "ctrl+alt+f9", "command": "workbench.action.tasks.runTask", "args": FLASH_TASK_LABEL}, data)
+            self.assertFalse([x for x in data if x.get("command") in ("workbench.action.tasks.build", "workbench.action.debug.start")])  # 自带键不写
+            self.assertEqual(current_keys(kb), {"build": "ctrl+shift+b", "flash": "ctrl+alt+f9", "debug": "f5"})
+            # 再改回默认：只留一套，不重复
+            apply_keys(kb, {"build": "f7", "flash": "f8", "debug": "f5"}, mgr, ext.parent)
+            data = read_jsonc_file(kb)
+            self.assertEqual(sum(1 for x in data if x.get("args") == FLASH_TASK_LABEL), 1)
+            self.assertEqual([x["key"] for x in data if x.get("command") == "workbench.action.tasks.build"], ["f7"])
+            with self.assertRaises(ValueError):
+                apply_keys(kb, {"build": "ctrl+alt+a", "flash": "f8", "debug": "f5"}, mgr, ext.parent)
+
+    def test_generated_projects_have_flash_task_and_hpm_download(self) -> None:
+        from core.keybind import FLASH_TASK_LABEL
+
+        with tempfile.TemporaryDirectory() as td:
+            proj = Path(td) / "stm"
+            proj.mkdir()
+            (proj / "CMakeLists.txt").write_text("project(x)\n", encoding="utf-8")
+            t, _ = generate_vscode_tasks_and_launch(proj, "x", r"X:\o.exe", "target/stm32f4x.cfg", probe_type="stlink")
+            tasks = {x["label"]: x for x in parse_jsonc(t.read_text(encoding="utf-8"))["tasks"]}
+            self.assertEqual(tasks[FLASH_TASK_LABEL]["dependsOn"], "Flash (OpenOCD ST-Link)")
+
+            sdk = _make_fake_hpm_sdk(Path(td) / "env")
+            hp = Path(td) / "hpm"
+            hp.mkdir()
+            files = generate_hpm_vscode_project_config(hp, sdk, "evk_big")
+            tasks = {x["label"]: x for x in parse_jsonc(Path(files["tasks"]).read_text(encoding="utf-8"))["tasks"]}
+            self.assertEqual(tasks[FLASH_TASK_LABEL]["dependsOn"], "HPM: Flash (OpenOCD)")
+            cfg = parse_jsonc(Path(files["launch"]).read_text(encoding="utf-8"))["configurations"][0]
+            self.assertEqual(cfg["imageAndSymbols"]["imageFileName"], cfg["program"])  # F5 下载程序
+            self.assertEqual(cfg["preLaunchTask"], "HPM: Build")
 
 
 class TestReadinessHonorsVSCodeSettings(unittest.TestCase):

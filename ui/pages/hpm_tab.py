@@ -2,27 +2,53 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import os
 import subprocess
+from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import QCheckBox, QComboBox, QFileDialog, QGridLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout
+from PySide6.QtWidgets import (
+    QButtonGroup,
+    QCheckBox,
+    QComboBox,
+    QFileDialog,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPlainTextEdit,
+    QPushButton,
+    QRadioButton,
+    QVBoxLayout,
+    QWidget,
+)
 
 from core.hpm_board import (
     BUILD_TYPE_DESC,
     HpmBoard,
     HpmSample,
     available_build_types,
-    create_hpm_project,
     default_build_type,
     list_hpm_boards,
     list_hpm_samples,
     load_build_type_rules,
     validate_project_name,
 )
-from core.proc import CREATE_NO_WINDOW
+from core.hpm_board_lib import (
+    PINMUX_EXTENSION_ID,
+    apply_hpmpc,
+    board_hpmpc,
+    create_board_from_sdk,
+    find_board_dirs,
+    import_board_dir,
+    library_dir,
+    list_library_boards,
+    load_prefs,
+    preview_apply_hpmpc,
+    save_prefs,
+    unique_board_name,
+)
+from core.hpm_project import MIDDLEWARES, create_project, find_ses_main_project, plan_team_template
 from core.hpm_support import (
     HPM_PROBES,
     HpmSdkInstallation,
@@ -35,11 +61,12 @@ from core.hpm_support import (
     generate_ses_vscode_tasks_and_launch,
     inspect_hpm_sdk_dir,
 )
+from core.proc import CREATE_NO_WINDOW
+from core.project_verify import ProjectVerifyResult, verify_project_build_and_clangd
+from ui.common import MONO_STYLE, AppContext, BasePage, button_row, group, hint_label, option_checkbox
+from ui.pages.cmake_tab import verify_message
 
 PROBE_FROM_BOARD = "按板卡默认（board yaml 的 openocd-probe）"
-from core.project_verify import ProjectVerifyResult, verify_project_build_and_clangd
-from ui.common import AppContext, BasePage, button_row, group, hint_label, option_checkbox
-from ui.pages.cmake_tab import verify_message
 
 
 class HpmTab(BasePage):
@@ -114,47 +141,162 @@ class HpmTab(BasePage):
         self.btn_gen.setObjectName("PrimaryBtn")
         self.btn_gen.clicked.connect(self._apply_hpm)
         layout.addWidget(button_row(self.btn_gen))
-        layout.addWidget(hint_label("RISC-V 芯片不使用 cortex-debug：请在 VS Code 安装 eclipse-cdt.cdt-gdb-vscode，按 F5 即可通过生成的 launch.json 调试。"))
+        layout.addWidget(hint_label("RISC-V 芯片不使用 cortex-debug：请在 VS Code 安装 eclipse-cdt.cdt-gdb-vscode。快捷键：编译（默认 F7）、编译并烧录（默认 F8）、编译 + 烧录 + 调试（F5），按键可在「体感配置与预设」页修改。"))
 
-        # ---------------- 新建工程（替代官方 start_gui 的 Generate） ----------------
-        newbox = group("新建 HPM 工程（从 SDK 例程或空白模板创建，并直接生成 VS Code 配置）")
-        ng = QGridLayout(newbox)
-        ng.addWidget(
-            hint_label("使用上方选择的 sdk_env、板卡、编译类型和下载器。例程列表按板卡 yaml 的 feature 与例程 app.yaml 的 dependency 筛选，规则与官方 start_gui 相同。"),
-            0, 0, 1, 3,
+        # ---------------- 新建工程：板卡方案 → 引脚 → 来源 → 中间件 → 生成 ----------------
+        newbox = group("新建 HPM 工程（替代官方 start_gui：选板卡方案与引脚、选来源、勾中间件，一键生成可编译工程）")
+        nv = QVBoxLayout(newbox)
+        nv.addWidget(
+            hint_label(
+                "流程：① 在上方「目标板卡」选战队板卡方案（或 SDK 评估板）；② 可用官方引脚插件改引脚后「套用引脚文件」；"
+                "③ 选工程来源与中间件；④ 生成。板卡方案会复制进工程的 boards/ 目录，工程提交 Git 后队友直接能编。",
+                "HintBlue",
+            )
         )
+
+        # ① 板卡方案库
+        lib = group("① 板卡方案（默认引脚分配）")
+        lg = QGridLayout(lib)
+        self.lbl_lib = hint_label("")
+        btn_import = QPushButton("导入板卡目录...")
+        btn_import.clicked.connect(self._import_board_dialog)
+        btn_scan = QPushButton("扫描战队工程...")
+        btn_scan.clicked.connect(self._scan_boards)
+        btn_from_sdk = QPushButton("以当前评估板新建方案...")
+        btn_from_sdk.clicked.connect(self._board_from_sdk)
+        btn_lib_dir = QPushButton("打开方案目录")
+        btn_lib_dir.clicked.connect(self._open_library_dir)
+        lg.addWidget(self.lbl_lib, 0, 0, 1, 3)
+        lg.addWidget(button_row(btn_import, btn_scan, btn_from_sdk, btn_lib_dir), 1, 0, 1, 3)
+        nv.addWidget(lib)
+
+        # ② 引脚文件
+        pin = group("② 引脚分配文件（.hpmpc，先楫官方 HPM Pinmux Tool）")
+        pg = QGridLayout(pin)
+        self.ed_hpmpc = QLineEdit()
+        self.ed_hpmpc.setPlaceholderText("当前板卡方案自带的引脚文件；也可以选自己用插件保存的 .hpmpc")
+        btn_hpmpc = QPushButton("选引脚文件...")
+        btn_hpmpc.clicked.connect(self._browse_hpmpc)
+        self.btn_pin_edit = QPushButton("在 VS Code 引脚插件中编辑")
+        self.btn_pin_edit.clicked.connect(self._edit_pins_in_vscode)
+        self.btn_pin_preview = QPushButton("预览变更")
+        self.btn_pin_preview.clicked.connect(lambda: self._apply_pins(preview_only=True))
+        self.btn_pin_apply = QPushButton("套用到板卡方案")
+        self.btn_pin_apply.setObjectName("PrimaryBtn")
+        self.btn_pin_apply.clicked.connect(lambda: self._apply_pins(preview_only=False))
+        pg.addWidget(QLabel("引脚文件："), 0, 0)
+        pg.addWidget(self.ed_hpmpc, 0, 1)
+        pg.addWidget(btn_hpmpc, 0, 2)
+        pg.addWidget(button_row(self.btn_pin_edit, self.btn_pin_preview, self.btn_pin_apply), 1, 1, 1, 2)
+        pg.addWidget(
+            hint_label(
+                "只重新生成 CAN / UART / SPI / I2C / PWM / USB / GPTMR 的 init_xxx_pins()；GPIO、LED、按键等函数原样保留。"
+                "原 pinmux.c 里对同一引脚的手改（LOOP_BACK、PAD_CTL、注释掉的片选）会保留。写入前自动备份。"
+            ),
+            2, 1, 1, 2,
+        )
+        pg.setColumnStretch(1, 1)
+        nv.addWidget(pin)
+
+        # ③ 工程来源
+        src = group("③ 工程来源")
+        sg = QGridLayout(src)
+        self.rb_blank = QRadioButton("空白工程（main.c）")
+        self.rb_sample = QRadioButton("SDK 例程")
+        self.rb_tpl = QRadioButton("战队工程 / 模板（CMake 或 SES，复制工程 + 战队库）")
+        self.rb_blank.setChecked(True)
+        self._src_group = QButtonGroup(self)
+        for i, rb in enumerate((self.rb_blank, self.rb_sample, self.rb_tpl)):
+            self._src_group.addButton(rb, i)
+        self._src_group.idToggled.connect(lambda _i, on: on and self._on_source_changed())
+        row = QWidget()
+        rl = QHBoxLayout(row)
+        rl.setContentsMargins(0, 0, 0, 0)
+        for rb in (self.rb_blank, self.rb_sample, self.rb_tpl):
+            rl.addWidget(rb)
+        rl.addStretch()
+        sg.addWidget(row, 0, 0, 1, 3)
         self.cb_sample = QComboBox()
         self.cb_sample.setEditable(True)
         self.cb_sample.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self.cb_sample.completer().setFilterMode(Qt.MatchFlag.MatchContains)
         self.cb_sample.completer().setCompletionMode(self.cb_sample.completer().CompletionMode.PopupCompletion)
         self.cb_sample.currentIndexChanged.connect(self._on_sample_changed)
-        self.chk_all_samples = QCheckBox("显示该板卡不支持的例程")
+        self.chk_all_samples = QCheckBox("显示不支持的")
         self.chk_all_samples.toggled.connect(lambda _v: self._fill_samples())
         self.lbl_sample = hint_label("")
+        self.ed_tpl = QLineEdit()
+        self.ed_tpl.setPlaceholderText("战队工程目录：CMake 工程（含 CMakeLists.txt）或老 SES 工程（含 core0.emProject，会自动转换）")
+        btn_tpl = QPushButton("选模板...")
+        btn_tpl.clicked.connect(self._browse_template)
+        self.ed_libs = QLineEdit()
+        self.ed_libs.setPlaceholderText("战队库所在仓库（可多个，用 ; 分隔）：模板旁边没有或子模块没拉取时从这里找 robofusionlib 等")
+        btn_libs = QPushButton("添加仓库...")
+        btn_libs.clicked.connect(self._add_lib_dir)
+        self.lbl_tpl = hint_label("")
+        self.lbl_sample_title = QLabel("例程：")
+        self.lbl_tpl_title = QLabel("模板：")
+        self.lbl_libs_title = QLabel("战队库：")
+        sg.addWidget(self.lbl_sample_title, 1, 0)
+        sg.addWidget(self.cb_sample, 1, 1)
+        sg.addWidget(self.chk_all_samples, 1, 2)
+        sg.addWidget(self.lbl_sample, 2, 1, 1, 2)
+        sg.addWidget(self.lbl_tpl_title, 3, 0)
+        sg.addWidget(self.ed_tpl, 3, 1)
+        sg.addWidget(btn_tpl, 3, 2)
+        sg.addWidget(self.lbl_libs_title, 4, 0)
+        sg.addWidget(self.ed_libs, 4, 1)
+        sg.addWidget(btn_libs, 4, 2)
+        sg.addWidget(self.lbl_tpl, 5, 1, 1, 2)
+        sg.setColumnStretch(1, 1)
+        self._sample_widgets = (self.lbl_sample_title, self.cb_sample, self.chk_all_samples, self.lbl_sample)
+        self._tpl_widgets = (self.lbl_tpl_title, self.ed_tpl, btn_tpl, self.lbl_libs_title, self.ed_libs, btn_libs, self.lbl_tpl)
+        nv.addWidget(src)
+
+        # ④ 中间件 + 生成
+        gen = group("④ 中间件与生成")
+        gg = QGridLayout(gen)
+        self.chk_mw: dict[str, QCheckBox] = {}
+        mrow = QWidget()
+        ml = QHBoxLayout(mrow)
+        ml.setContentsMargins(0, 0, 0, 0)
+        for key, mw in MIDDLEWARES.items():
+            c = QCheckBox(mw.title)
+            c.setToolTip(mw.note)
+            ml.addWidget(c)
+            self.chk_mw[key] = c
+        ml.addStretch()
+        gg.addWidget(QLabel("中间件："), 0, 0)
+        gg.addWidget(mrow, 0, 1, 1, 2)
+        gg.addWidget(hint_label("战队模板自己的 CMakeLists 已开启的中间件不会重复添加。hpm_math 只能用软件实现：硬件 DSP 库只支持 Andes 工具链。"), 1, 1, 1, 2)
         self.ed_new_name = QLineEdit()
         self.ed_new_name.setPlaceholderText("工程文件夹名（字母 / 数字 / 下划线 / 短横线）")
         self.ed_new_parent = QLineEdit()
         self.ed_new_parent.setPlaceholderText("新工程放在哪个文件夹下（路径越短越好，hpm_sdk 对长路径敏感）")
         btn_parent = QPushButton("选择位置...")
         btn_parent.clicked.connect(lambda: self._pick_dir(self.ed_new_parent, "选择新工程所在的文件夹"))
-        ng.addWidget(QLabel("例程："), 1, 0)
-        ng.addWidget(self.cb_sample, 1, 1)
-        ng.addWidget(self.chk_all_samples, 1, 2)
-        ng.addWidget(self.lbl_sample, 2, 1, 1, 2)
-        ng.addWidget(QLabel("工程名："), 3, 0)
-        ng.addWidget(self.ed_new_name, 3, 1, 1, 2)
-        ng.addWidget(QLabel("存放位置："), 4, 0)
-        ng.addWidget(self.ed_new_parent, 4, 1)
-        ng.addWidget(btn_parent, 4, 2)
-        self.btn_new = QPushButton("新建工程并生成 VS Code 配置")
+        gg.addWidget(QLabel("工程名："), 2, 0)
+        gg.addWidget(self.ed_new_name, 2, 1, 1, 2)
+        gg.addWidget(QLabel("存放位置："), 3, 0)
+        gg.addWidget(self.ed_new_parent, 3, 1)
+        gg.addWidget(btn_parent, 3, 2)
+        self.btn_new = QPushButton("生成工程并配置 VS Code")
         self.btn_new.setObjectName("PrimaryBtn")
         self.btn_new.clicked.connect(self._create_project)
-        ng.addWidget(button_row(self.btn_new), 5, 0, 1, 3)
-        ng.setColumnStretch(1, 1)
+        gg.addWidget(button_row(self.btn_new), 4, 0, 1, 3)
+        gg.setColumnStretch(1, 1)
+        nv.addWidget(gen)
         layout.addWidget(newbox)
         self._samples: list[HpmSample] = []
         self._samples_key = ""
+        prefs = load_prefs()
+        self.ed_tpl.setText(prefs.get("template_dir", ""))
+        self.ed_libs.setText(prefs.get("lib_dirs", ""))
+        self.ed_new_parent.setText(prefs.get("new_parent", ""))
+        for k, on in (prefs.get("middleware") or {}).items():
+            if k in self.chk_mw:
+                self.chk_mw[k].setChecked(bool(on))
+        self._on_source_changed()
 
         ses = group("老 SES (.emProject) 零红线接管（方案 1：本机 compile_commands.json + 极简 .clangd）")
         sg = QGridLayout(ses)
@@ -255,20 +397,35 @@ class HpmTab(BasePage):
 
     # ------------------------------------------------------------------
     # 板卡 / 编译类型（读 SDK 自带的 yaml，和官方 start_gui 同一套规则）
-    def _populate_boards(self, sdk: HpmSdkInstallation | None) -> None:
+    def _populate_boards(self, sdk: HpmSdkInstallation | None, select: str = "") -> None:
         prev = self._selected_board()
-        prev_name = prev.name if prev else "hpm6750evk2"
+        prev_name = select or (prev.name if prev else load_prefs().get("board", "hpm6750evk2"))
         self.cb_chip.blockSignals(True)
         self.cb_chip.clear()
-        boards = list_hpm_boards(sdk.hpm_sdk_base) if sdk else []
-        for b in boards:
-            self.cb_chip.addItem(b.display_label, userData=b)
+        lib = list_library_boards()
+        sdk_boards = list_hpm_boards(sdk.hpm_sdk_base) if sdk else []
+        boards: list[HpmBoard] = []
+        for b in lib:
+            self.cb_chip.addItem(f"[方案] {b.name} — {b.soc}" + (f" + {b.on_board_ram.upper()}" if b.on_board_ram else ""), userData=b)
+            boards.append(b)
+        for b in sdk_boards:
+            if b.name in {x.name for x in lib}:
+                continue
+            self.cb_chip.addItem(f"[SDK 评估板] {b.display_label}", userData=b)
+            boards.append(b)
         if not boards:
-            self.cb_chip.addItem("先选择 sdk_env（板卡列表来自 hpm_sdk/boards）", userData=None)
+            self.cb_chip.addItem("先选择 sdk_env（评估板列表来自 hpm_sdk/boards）", userData=None)
         idx = next((i for i, b in enumerate(boards) if b.name == prev_name), 0)
         self.cb_chip.setCurrentIndex(idx)
         self.cb_chip.blockSignals(False)
         self._rules = load_build_type_rules(sdk.root_dir) if sdk else None
+        if hasattr(self, "lbl_lib"):
+            n53 = sum(1 for b in lib if b.soc.upper().startswith("HPM53"))
+            n67 = sum(1 for b in lib if b.soc.upper().startswith("HPM67"))
+            self.lbl_lib.setText(
+                f"本机板卡方案 {len(lib)} 个（HPM6750 {n67} 个，HPM53xx {n53} 个），保存在 {library_dir()}。"
+                + ("" if lib else "\n还没有方案：可「扫描战队工程」导入现有板卡目录，或选中一块评估板后「以当前评估板新建方案」。")
+            )
         self._on_board_changed(idx)
 
     def _selected_board(self) -> HpmBoard | None:
@@ -281,7 +438,13 @@ class HpmTab(BasePage):
             self.lbl_board.setText("")
         else:
             ram = f"外部 RAM：{b.on_board_ram.upper()}" if b.on_board_ram else "无外部 RAM"
-            self.lbl_board.setText(f"SoC {b.soc} | {ram} | OpenOCD：soc/{b.openocd_soc}.cfg + probes/{b.openocd_probe}.cfg")
+            kind = "战队板卡方案" if b.custom else "SDK 评估板（引脚是评估板的）"
+            self.lbl_board.setText(f"{kind} | SoC {b.soc} | {ram} | OpenOCD：soc/{b.openocd_soc}.cfg + probes/{b.openocd_probe}.cfg")
+        if hasattr(self, "ed_hpmpc"):
+            hp = board_hpmpc(b.board_dir) if b is not None and b.custom else None
+            self.ed_hpmpc.setText(str(hp) if hp else "")
+            for w in (self.btn_pin_preview, self.btn_pin_apply):
+                w.setEnabled(b is not None and b.custom)
         self._refresh_build_types()
         self._load_samples()
 
@@ -321,8 +484,7 @@ class HpmTab(BasePage):
         show_all = self.chk_all_samples.isChecked()
         self.cb_sample.blockSignals(True)
         self.cb_sample.clear()
-        self.cb_sample.addItem("（空白工程：只有 main.c）", userData="blank")
-        idx = 0
+        idx = -1
         for s in self._samples:
             if not s.supported and not show_all:
                 continue
@@ -330,9 +492,9 @@ class HpmTab(BasePage):
             self.cb_sample.addItem(label, userData=s)
             if s.rel == prev_rel or (not prev_rel and s.rel == "samples/hello_world"):
                 idx = self.cb_sample.count() - 1
-        self.cb_sample.setCurrentIndex(idx)
+        self.cb_sample.setCurrentIndex(idx if idx >= 0 else (0 if self.cb_sample.count() else -1))
         self.cb_sample.blockSignals(False)
-        self._on_sample_changed(idx)
+        self._on_sample_changed(self.cb_sample.currentIndex())
 
     def _selected_sample(self) -> HpmSample | None:
         d = self.cb_sample.currentData()
@@ -341,16 +503,14 @@ class HpmTab(BasePage):
     def _on_sample_changed(self, _idx: int) -> None:
         s = self._selected_sample()
         if s is None:
-            self.lbl_sample.setText("空白工程：CMakeLists.txt + src/main.c（调用 board_init），适合从零写自己的代码。")
+            self.lbl_sample.setText("请选择例程（输入关键字可搜索）")
             name = "my_hpm_app"
         else:
             extra = "；双核例程，会连同 core1 一起复制，core0 编译时自动构建 core1" if s.linked_project else ""
             self.lbl_sample.setText(f"来源：hpm_sdk/{s.rel}{extra}" + (f"\n[注意] {s.reason}" if not s.supported else ""))
             name = Path(s.rel).name if Path(s.rel).name not in ("core0", "core1") else Path(s.rel).parent.name
-        cur = self.ed_new_name.text().strip()
-        if not cur or cur == getattr(self, "_auto_name", ""):
-            self.ed_new_name.setText(name)
-        self._auto_name = name
+        if self._source() == "sample":
+            self._set_auto_name(name)
 
     def _refresh_build_types(self) -> None:
         b = self._selected_board()
@@ -454,7 +614,7 @@ class HpmTab(BasePage):
             msg = f"已生成 HPM VS Code 配置（{sdk.display_label}，BOARD={files['board']}，HPM_BUILD_TYPE={files['build_type']}）：\n" + "\n".join(
                 f"- {k}: {v}" for k, v in files.items() if k in ("settings", "clangd", "tasks", "launch")
             )
-            msg += "\n\n在 VS Code 按 Ctrl+Shift+B 编译（首次会自动执行 CMake 配置），F5 调试。"
+            msg += "\n\n在 VS Code 里：编译（默认 F7）、编译并烧录（默认 F8）、编译 + 烧录 + 调试（F5），按键可在「体感配置与预设」页修改。首次编译会自动执行 CMake 配置。"
             if portable:
                 msg += "\n\n[提示] 团队模式：请在第 4 页勾选「写入本机工具路径变量」并应用，写入 embedded.hpmSdkBase 等变量。"
             self.log(msg.replace("\n", " | "))
@@ -470,15 +630,305 @@ class HpmTab(BasePage):
             [self.btn_gen],
         )
 
+    # ------------------------------------------------------------------
+    # ① 板卡方案库
+    def _reload_boards(self, select: str = "") -> None:
+        self._samples_key = ""
+        self._populate_boards(self._selected_sdk(), select=select)
+
+    def _require_sdk(self) -> HpmSdkInstallation | None:
+        sdk = self._selected_sdk()
+        if sdk is None:
+            self.warn("提示", "请先在上方选择 sdk_env。")
+        return sdk
+
+    def _import_board_dialog(self) -> None:
+        sdk = self._require_sdk()
+        if sdk is None:
+            return
+        chosen = QFileDialog.getExistingDirectory(self, "选择板卡目录（含 pinmux.c / board.c / board.h）", self.dialog_dir())
+        if chosen:
+            self._import_boards([chosen], sdk)
+
+    def _import_boards(self, dirs: list[str], sdk: HpmSdkInstallation) -> None:
+        taken = {b.name for b in list_library_boards()} | {b.name for b in list_hpm_boards(sdk.hpm_sdk_base)}
+        plan = []
+        for d in dirs:
+            name = Path(d).name
+            if not name.lower().startswith("wpie") or name in taken:
+                name = unique_board_name("wpie_" + name if not name.lower().startswith("wpie") else name, taken)
+            taken.add(name)
+            plan.append((d, name))
+        text = "\n".join(f"{n}  ←  {d}" for d, n in plan)
+        if not self.ask("导入板卡方案", f"将复制到 {library_dir()}（不改动原目录）：\n\n{text}\n\n继续？"):
+            return
+        base = sdk.hpm_sdk_base
+
+        def _task(c):
+            out = []
+            for d, n in plan:
+                c.check_cancel()
+                try:
+                    r = import_board_dir(d, base, name=n)
+                    out.append((n, True, r.notes))
+                except Exception as exc:  # noqa: BLE001
+                    out.append((n, False, [str(exc)]))
+            return out
+
+        def _done(results) -> None:
+            ok = [n for n, good, _ in results if good]
+            lines = []
+            for n, good, notes in results:
+                lines.append(("✔ " if good else "✘ ") + n)
+                lines += [f"    - {x}" for x in notes]
+            self._reload_boards(select=ok[0] if ok else "")
+            self.log("导入板卡方案：" + ", ".join(ok))
+            self.info("导入完成", "\n".join(lines))
+
+        self.run_task("hpm_board_lib", "导入板卡方案", _task, _done)
+
+    def _scan_boards(self) -> None:
+        sdk = self._require_sdk()
+        if sdk is None:
+            return
+        chosen = QFileDialog.getExistingDirectory(self, "选择要扫描的战队工程根目录（例如 E:\\W.PIE-project）", self.dialog_dir())
+        if not chosen:
+            return
+        names = {b.name for b in list_hpm_boards(sdk.hpm_sdk_base)}
+
+        def _done(cands) -> None:
+            if not cands:
+                self.info("扫描结果", "没有找到板卡目录（需要同时含 pinmux.c、board.c、board.h）。")
+                return
+            lines = []
+            for i, c in enumerate(cands, 1):
+                tags = [c.soc or "芯片未知", "有 yaml" if c.has_yaml else "无 yaml（会自动补齐）", "有引脚文件" if c.has_hpmpc else "无引脚文件"]
+                dup = f"，另有 {len(c.duplicates)} 份相同副本" if c.duplicates else ""
+                lines.append(f"{i}. {c.name}（{'，'.join(tags)}{dup}）\n   {c.path}")
+            self.log(f"扫描到 {len(cands)} 个不同的板卡目录")
+            if self.ask("扫描结果", "找到以下板卡目录（内容相同的副本已合并）：\n\n" + "\n".join(lines) + "\n\n全部导入为板卡方案？"):
+                self._import_boards([c.path for c in cands if c.soc], sdk)
+
+        self.run_task("hpm_board_lib", "扫描战队板卡目录", lambda c: find_board_dirs(chosen, sdk_board_names=names), _done)
+
+    def _board_from_sdk(self) -> None:
+        sdk, b = self._require_sdk(), self._selected_board()
+        if sdk is None or b is None:
+            return
+        if b.custom:
+            self.info("提示", "请先在「目标板卡」里选一块 [SDK 评估板]（例如 hpm5300evk），再以它为底新建方案。")
+            return
+        taken = {x.name for x in list_library_boards()}
+        soc = b.soc.lower()
+        name = unique_board_name(f"wpie_{soc}", taken)
+        if not self.ask("新建板卡方案", f"以评估板 {b.name} 为底新建方案 {name}：\n\n引脚先和评估板相同，之后用引脚插件改成自己板子的分配，再「套用到板卡方案」。\n\n继续？"):
+            return
+        base = sdk.hpm_sdk_base
+
+        def _done(res) -> None:
+            self._reload_boards(select=res.board.name)
+            self.info("已新建板卡方案", f"{res.board.name}（{res.board.soc}）\n\n" + "\n".join(f"- {n}" for n in res.notes))
+
+        self.run_task("hpm_board_lib", "新建板卡方案", lambda c: create_board_from_sdk(base, b.name, name), _done)
+
+    def _open_library_dir(self) -> None:
+        d = library_dir()
+        d.mkdir(parents=True, exist_ok=True)
+        os.startfile(str(d))  # type: ignore[attr-defined]
+
+    # ------------------------------------------------------------------
+    # ② 引脚文件
+    def _browse_hpmpc(self) -> None:
+        b = self._selected_board()
+        start = self.ed_hpmpc.text().strip() or (b.board_dir if b else "")
+        chosen, _ = QFileDialog.getOpenFileName(self, "选择引脚分配文件", self.dialog_dir(start), "HPM Pinmux Tool (*.hpmpc)")
+        if chosen:
+            self.ed_hpmpc.setText(chosen)
+
+    def _edit_pins_in_vscode(self) -> None:
+        """用 VS Code 打开 .hpmpc：装了官方插件会直接进入图形化引脚 / 时钟编辑器，没装就先装。"""
+        b = self._selected_board()
+        hp = self.ed_hpmpc.text().strip()
+        code = self.state.vscode().code_cmd
+        if not code or not Path(code).is_file():
+            self.warn("未找到 VS Code", "没有检测到 code.cmd。")
+            return
+        if not hp:
+            if b is None or not b.custom:
+                self.info("提示", "SDK 评估板没有可编辑的引脚文件。请先「以当前评估板新建方案」，或选一个已有的 .hpmpc。")
+                return
+            self.info("提示", f"板卡方案 {b.name} 还没有引脚文件。将用 VS Code 打开方案目录：请在引脚插件侧栏新建工程（芯片选 {b.soc}），保存到该目录后回来点「选引脚文件」。")
+            self._open_in_vscode(Path(b.board_dir))
+            return
+        installed = self._pinmux_ext_installed(code)
+        if not installed:
+            if not self.ask("安装引脚插件", f"需要先在 VS Code 安装先楫官方插件 {PINMUX_EXTENSION_ID}（HPM Pinmux Tool）。现在安装？"):
+                return
+
+        def _task(c):
+            from core.extensions import install_extensions
+
+            if not installed:
+                res = install_extensions(code, [PINMUX_EXTENSION_ID], log_cb=c.log, cancel=c.cancel)
+                ok, msg = res.get(PINMUX_EXTENSION_ID, (False, "未知错误"))
+                if not ok:
+                    raise RuntimeError(f"插件安装失败：{msg}")
+            return True
+
+        def _done(_r) -> None:
+            folder = Path(hp).parent
+            cmd = ["cmd.exe", "/c", code, str(folder), str(hp)] if code.lower().endswith(".cmd") else [code, str(folder), str(hp)]
+            subprocess.Popen(cmd, creationflags=CREATE_NO_WINDOW, close_fds=True, env=os.environ.copy())
+            self.log(f"已用 VS Code 打开引脚文件：{hp}")
+            self.info(
+                "在 VS Code 中编辑引脚",
+                "插件打开后在图形界面里改引脚并保存（Ctrl+S）。\n\n改完回到这里点「预览变更」确认，再「套用到板卡方案」。"
+                "\n\n注意：插件自己的「生成代码」只输出一个整体的 init_pins()，不要用它覆盖板卡目录里的 pinmux.c。",
+            )
+
+        self.run_task("vscode_ext", "准备 HPM 引脚插件", _task, _done, [self.btn_pin_edit])
+
+    def _pinmux_ext_installed(self, code: str) -> bool:
+        ext_dir = self.state.vscode().extensions_dir
+        if ext_dir and Path(ext_dir).is_dir():
+            return any(p.name.lower().startswith(PINMUX_EXTENSION_ID.lower() + "-") for p in Path(ext_dir).iterdir())
+        return False
+
+    def _apply_pins(self, preview_only: bool) -> None:
+        sdk, b = self._require_sdk(), self._selected_board()
+        if sdk is None or b is None:
+            return
+        if not b.custom:
+            self.info("提示", "引脚文件只能套用到战队板卡方案上（SDK 评估板目录不修改）。")
+            return
+        hp = self.ed_hpmpc.text().strip()
+        if not hp or not Path(hp).is_file():
+            self.warn("提示", "请先选择引脚文件（.hpmpc）。")
+            return
+        base = sdk.hpm_sdk_base
+        mgr = self.backup_mgr
+
+        def _done(res) -> None:
+            if preview_only:
+                self._show_text("引脚变更预览", f"{b.name} ← {Path(hp).name}\n\n{res.summary}\n\n---------- 生成的 pinmux.c ----------\n{res.pinmux_c}")
+                return
+            self.files_changed()
+            self.log(f"已套用引脚文件 {Path(hp).name} 到板卡方案 {b.name}")
+            self.info("套用完成", f"已更新 {b.name}/pinmux.c、pinmux.h（写入前已备份）。\n\n{res.summary}\n\n之后新建的工程会使用新引脚；已有工程需要重新复制 boards/{b.name}/。")
+
+        def _err(exc: BaseException, _t: str) -> None:
+            self.warn("无法套用引脚文件", str(exc))
+
+        if preview_only:
+            self.run_task("hpm_pins", "预览引脚变更", lambda c: preview_apply_hpmpc(b, hp, base), _done, [self.btn_pin_preview], _err)
+            return
+        if not self.ask("套用引脚文件", f"用 {Path(hp).name} 重新生成板卡方案 {b.name} 的 pinmux.c / pinmux.h（写入前自动备份）。建议先点「预览变更」。继续？"):
+            return
+        self.run_task("hpm_pins", "套用引脚文件", lambda c: apply_hpmpc(b, hp, base, backup_mgr=mgr), _done, [self.btn_pin_apply], _err)
+
+    def _show_text(self, title: str, text: str) -> None:
+        from PySide6.QtWidgets import QDialog, QDialogButtonBox
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle(title)
+        dlg.resize(900, 640)
+        lay = QVBoxLayout(dlg)
+        ed = QPlainTextEdit(text)
+        ed.setReadOnly(True)
+        ed.setStyleSheet(MONO_STYLE)
+        lay.addWidget(ed)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        bb.rejected.connect(dlg.reject)
+        lay.addWidget(bb)
+        dlg.exec()
+
+    # ------------------------------------------------------------------
+    # ③ 来源
+    def _source(self) -> str:
+        return {0: "blank", 1: "sample", 2: "template"}.get(self._src_group.checkedId(), "blank")
+
+    def _on_source_changed(self) -> None:
+        s = self._source()
+        for w in self._sample_widgets:
+            w.setVisible(s == "sample")
+        for w in self._tpl_widgets:
+            w.setVisible(s == "template")
+        if s == "template":
+            self._check_template()
+        elif s == "sample":
+            self._on_sample_changed(self.cb_sample.currentIndex())
+        else:
+            self._set_auto_name("my_hpm_app")
+
+    def _browse_template(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(self, "选择战队模板工程目录（含 CMakeLists.txt）", self.dialog_dir(self.ed_tpl.text().strip()))
+        if chosen:
+            self.ed_tpl.setText(chosen)
+            self._check_template()
+
+    def _add_lib_dir(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(self, "选择包含 robofusionlib 等战队库的仓库目录", self.dialog_dir())
+        if chosen:
+            cur = [x for x in self.ed_libs.text().split(";") if x.strip()]
+            if chosen not in cur:
+                cur.append(chosen)
+            self.ed_libs.setText(";".join(cur))
+            self._check_template()
+
+    def _lib_dirs(self) -> list[str]:
+        return [x.strip() for x in self.ed_libs.text().split(";") if x.strip()]
+
+    def _check_template(self) -> None:
+        tpl = self.ed_tpl.text().strip()
+        self.lbl_tpl.setStyleSheet("")
+        if not tpl:
+            self.lbl_tpl.setText("选择一个战队工程：CMake 工程直接复制；老 SES 工程（.emProject）会转换成 CMake 工程。")
+            return
+        sdk = self._selected_sdk()
+        try:
+            emp = find_ses_main_project(tpl)
+            if emp is not None:
+                if sdk is None:
+                    raise ValueError("请先选择 sdk_env")
+                from core.hpm_ses_convert import plan_ses_project
+
+                plan = plan_ses_project(emp, sdk.hpm_sdk_base)
+                self.lbl_tpl.setText(f"SES 工程 {emp.name}，将转换为 CMake 工程：\n" + plan.summary)
+                self.lbl_tpl.setStyleSheet("color: #9A6700;" if plan.warnings else "")
+                self._set_auto_name(Path(tpl).parent.name if Path(tpl).is_dir() else Path(tpl).parent.parent.name)
+                return
+            plan = plan_team_template(tpl, self._lib_dirs())
+        except Exception as exc:  # noqa: BLE001
+            self.lbl_tpl.setText(f"[不可用] {exc}")
+            self.lbl_tpl.setStyleSheet("color: #CF222E;")
+            return
+        lines = [f"✔ ../{k} ← {v}" for k, v in plan.sibling_sources.items()]
+        lines += [f"✘ ../{k} 找不到或不完整（{', '.join(v[:2])}）" for k, v in plan.missing.items()]
+        lines += [f"! {w}" for w in plan.warnings]
+        self.lbl_tpl.setText("\n".join(lines) or "模板没有引用 ../ 下的战队库")
+        self.lbl_tpl.setStyleSheet("color: #CF222E;" if plan.missing else ("color: #9A6700;" if plan.warnings else ""))
+        self._set_auto_name(Path(tpl).parent.name if Path(tpl).parent.name else Path(tpl).name)
+
+    def _set_auto_name(self, name: str) -> None:
+        name = "".join(ch if ch.isalnum() or ch in "_-" else "_" for ch in name).strip("_") or "my_hpm_app"
+        cur = self.ed_new_name.text().strip()
+        if not cur or cur == getattr(self, "_auto_name", ""):
+            self.ed_new_name.setText(name)
+        self._auto_name = name
+
+    # ------------------------------------------------------------------
+    # ④ 生成
     def _create_project(self) -> None:
         sdk, board = self._selected_sdk(), self._selected_board()
         if sdk is None or board is None:
-            self.warn("提示", "请先在上方选择 sdk_env 和板卡。")
+            self.warn("提示", "请先在上方选择 sdk_env 和目标板卡。")
             return
-        if self.cb_sample.currentData() is None:
-            self.info("提示", "例程列表还在读取中，请稍候。")
+        source = self._source()
+        sample = self._selected_sample() if source == "sample" else None
+        if source == "sample" and sample is None:
+            self.info("提示", "请选择一个 SDK 例程（列表还在读取时请稍候）。")
             return
-        sample = self._selected_sample()
+        tpl = self.ed_tpl.text().strip() if source == "template" else ""
         try:
             name = validate_project_name(self.ed_new_name.text())
         except ValueError as exc:
@@ -492,52 +942,76 @@ class HpmTab(BasePage):
         if dest.exists() and any(dest.iterdir()):
             self.warn("目录已存在", f"{dest} 已存在且不为空，请换一个工程名。")
             return
-        mono = self.ed_mono.text().strip() or None
-        if mono:
+        is_ses = source == "template" and find_ses_main_project(tpl) is not None
+        if source == "template" and not is_ses:
             try:
-                Path(parent).resolve().relative_to(Path(mono).resolve())
-            except ValueError:
-                self.warn("位置不在总仓内", f"填写了总仓根目录 {mono}，新工程也必须放在总仓里面；不用总仓时请清空该栏。")
+                plan = plan_team_template(tpl, self._lib_dirs())
+            except Exception as exc:  # noqa: BLE001
+                self.warn("模板不可用", str(exc))
                 return
+            if plan.missing:
+                self.warn("缺少战队库", "以下库找不到或不完整，请在「战队库」里添加包含它们的仓库：\n" + "\n".join(f"../{k}" for k in plan.missing))
+                return
+        if not board.custom and not self.ask(
+            "使用的是 SDK 评估板", f"当前目标板卡是 SDK 评估板 {board.name}，引脚是评估板的，不是战队板子的。\n\n仍然继续？", danger=True
+        ):
+            return
         if sample is not None and not sample.supported:
             if not self.ask("例程可能不支持该板卡", f"{sample.name}：{sample.reason}\n\n仍然创建？", danger=True):
                 return
-        # 编译类型要同时满足板卡与例程 app.yaml 的 excluded_targets
         rules = getattr(self, "_rules", None)
         build_type = self.cb_build.currentData() or "flash_xip"
         if rules is not None:
             avail = available_build_types(board, rules, sdk.hpm_sdk_base, sample.excluded_targets if sample else [])
             if build_type not in avail:
                 build_type = default_build_type(board, rules, avail)
-        src = f"hpm_sdk/{sample.rel}" if sample else "空白模板"
-        if not self.ask("确认新建工程", f"将从 {src} 创建：\n{dest}\n\n板卡 {board.name}，编译类型 {build_type}，并生成 .vscode 与 .clangd。继续？"):
+        mw = [k for k, c in self.chk_mw.items() if c.isChecked()]
+        src_txt = {"blank": "空白工程", "sample": f"例程 {sample.name if sample else ''}", "template": f"{'SES 工程（转换为 CMake）' if is_ses else '战队模板'} {tpl}"}[source]
+        bt_txt = "按 SES 工程的链接脚本" if is_ses else build_type
+        mw_txt = "、".join(MIDDLEWARES[k].title for k in mw) or "无"
+        if not self.ask(
+            "确认生成工程",
+            f"位置：{dest}\n板卡：{board.name}（{board.soc}）\n来源：{src_txt}\n中间件：{mw_txt}\n编译类型：{bt_txt}\n\n继续？",
+        ):
             return
+        save_prefs(
+            board=board.name,
+            template_dir=self.ed_tpl.text().strip(),
+            lib_dirs=self.ed_libs.text().strip(),
+            new_parent=parent,
+            middleware={k: c.isChecked() for k, c in self.chk_mw.items()},
+        )
         probe = self._probe_label()
         portable = self.chk_portable.isChecked()
         mgr = self.backup_mgr
+        libs = self._lib_dirs()
 
         def _task(c):
-            proj = create_hpm_project(sdk.hpm_sdk_base, parent, name, sample)
+            res = create_project(sdk.hpm_sdk_base, board, parent, name, source=source, sample=sample, template_dir=tpl or None, lib_dirs=libs, middleware=mw)
             c.check_cancel()
+            bt = res.build_type or build_type
             files = generate_hpm_vscode_project_config(
-                proj, sdk, board, probe, workspace_root=mono, portable_mode=portable, backup_mgr=mgr, build_type=build_type
+                res.project_dir, sdk, res.board, probe, portable_mode=portable, backup_mgr=mgr, build_type=bt, secondary_core_dir=res.secondary_core_dir
             )
-            return proj, files
+            return res, files
 
         def _done(payload) -> None:
-            proj, files = payload
+            res, files = payload
             self.files_changed()
-            self.ed_proj.setText(str(proj))
+            self.ed_proj.setText(str(res.project_dir))
             self._refresh_build_types()
-            self.log(f"已新建 HPM 工程：{proj}（BOARD={files['board']}，HPM_BUILD_TYPE={files['build_type']}）")
-            ws = Path(mono) if mono else proj  # .vscode 写在 CMake 工程目录（双核例程是 core0）
+            self.log(f"已新建 HPM 工程：{res.project_dir}（BOARD={files['board']}，HPM_BUILD_TYPE={files['build_type']}）")
+            notes = "\n".join(f"- {n}" for n in res.notes)
             if self.ask(
-                "新建完成",
-                f"工程已创建：{proj}\n\n用 VS Code 打开后按 Ctrl+Shift+B 编译（首次会自动执行 CMake 配置），F5 调试，F8 烧录。\n\n现在用 VS Code 打开 {ws} 吗？",
+                "生成完成",
+                f"工程：{res.project_dir}\n\n{notes}\n\n用 VS Code 打开后：编译（默认 F7）、编译并烧录（默认 F8）、编译 + 烧录 + 调试（F5），按键可在「体感配置与预设」页修改。首次编译会自动执行 CMake 配置。\n\n现在用 VS Code 打开吗？",
             ):
-                self._open_in_vscode(ws)
+                self._open_in_vscode(res.project_dir)
 
-        self.run_task("project_write", "新建 HPM 工程", _task, _done, [self.btn_new])
+        def _err(exc: BaseException, _t: str) -> None:
+            self.warn("生成失败", str(exc))
+
+        self.run_task("project_write", "新建 HPM 工程", _task, _done, [self.btn_new], _err)
 
     def _open_in_vscode(self, folder: Path) -> None:
         code = self.state.vscode().code_cmd
