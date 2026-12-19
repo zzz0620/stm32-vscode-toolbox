@@ -1410,6 +1410,73 @@ class TestUnifiedKeybindings(unittest.TestCase):
             self.assertEqual(cfg["preLaunchTask"], "HPM: Build")
 
 
+class TestPinTable(unittest.TestCase):
+    """工具箱内置引脚表：可选引脚来自 SDK，冲突检查，改引脚后生成 pinmux.c。"""
+
+    def test_options_conflicts_and_apply(self) -> None:
+        from core.hpm_pintable import apply_pin_table, check_selection, load_pin_table, selection_differs
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sdk = _make_fake_hpm_sdk(root / "env")
+            TestHpmPinsAndProjectFlow._fake_soc(self, Path(sdk.hpm_sdk_base))
+            # 让 CAN0_TXD 有两个可选引脚
+            iom = Path(sdk.hpm_sdk_base) / "soc/HPMB/HPMBIG/hpm_iomux.h"
+            iom.write_text(iom.read_text(encoding="utf-8") + "#define IOC_PA17_FUNC_CTL_CAN0_TXD 7\n", encoding="utf-8")
+            b = TestHpmPinsAndProjectFlow._board(self, root / "src")
+            pm = b / "pinmux.c"
+            pm.write_text(pm.read_text(encoding="utf-8").replace(
+                "void init_spi_pins",
+                "void init_can_pins(CAN_Type *ptr)\n{\n    if (ptr == HPM_CAN0)\n    {\n"
+                "        HPM_IOC->PAD[IOC_PAD_PB15].FUNC_CTL = IOC_PB15_FUNC_CTL_CAN0_TXD;\n"
+                "        HPM_IOC->PAD[IOC_PAD_PB17].FUNC_CTL = IOC_PB17_FUNC_CTL_CAN0_RXD;\n    }\n}\n\nvoid init_spi_pins", 1), encoding="utf-8")
+            t = load_pin_table(b, sdk.hpm_sdk_base, "HPMBIG")
+            self.assertEqual(t.options["CAN0"]["TXD"], ["PA17", "PB15"])
+            self.assertEqual(t.assigned[("CAN0", "TXD")], "PB15")
+            self.assertIn(("SPI0", "CSN"), t.commented)
+            self.assertEqual(t.other_use.get("PA03"), "init_led_pins")
+            sel = dict(t.assigned)
+            self.assertEqual([x for x in check_selection(t, sel) if x.level == "error"], [])
+            self.assertFalse(selection_differs(t, sel))
+            bad = dict(sel)
+            bad[("SPI0", "SCLK")] = "PB15"  # 不是 SPI 能用的引脚，且与 CAN0 重复
+            self.assertTrue([x for x in check_selection(t, bad) if x.level == "error"])
+            sel[("CAN0", "TXD")] = "PA17"
+            self.assertTrue(selection_differs(t, sel))
+            res = apply_pin_table(t, sel, sdk.hpm_sdk_base)
+            c = (b / "pinmux.c").read_text(encoding="utf-8")
+            self.assertIn("IOC_PA17_FUNC_CTL_CAN0_TXD", c)
+            self.assertNotIn("IOC_PB15_FUNC_CTL_CAN0_TXD", c)
+            self.assertIn("// HPM_IOC->PAD[IOC_PAD_PD22].FUNC_CTL = IOC_PD22_FUNC_CTL_SPI0_CSN;", c)  # 注释掉的片选保持
+            self.assertIn("IOC_PAD_FUNC_CTL_LOOP_BACK_SET(1)", c)  # SPI SCLK 手改标志保留
+            self.assertIn("init_led_pins", c)
+            self.assertTrue(any("PB15 → PA17" in a for a in res.added))
+            self.assertEqual(res.removed, [])
+
+    def test_new_project_writes_pins_only_into_project(self) -> None:
+        import core.hpm_board_lib as L
+        from core.hpm_pintable import load_pin_table
+        from core.hpm_project import create_project, find_project_board
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sdk = _make_fake_hpm_sdk(root / "env")
+            TestHpmPinsAndProjectFlow._fake_soc(self, Path(sdk.hpm_sdk_base))
+            b = TestHpmPinsAndProjectFlow._board(self, root / "src")
+            lib = L.import_board_dir(b, sdk.hpm_sdk_base, name="wpie_big", soc="HPMBIG", dest_root=root / "lib").board
+            self.assertEqual(L.board_source_hash(b), L.read_board_note(lib.board_dir)["source_hash"])
+            t = load_pin_table(lib.board_dir, sdk.hpm_sdk_base, "HPMBIG")
+            sel = dict(t.assigned)
+            sel[("I2C0", "SCL")] = "PA06"
+            sel[("I2C0", "SDA")] = "PA05"
+            before = (Path(lib.board_dir) / "pinmux.c").read_text(encoding="utf-8")
+            pr = create_project(sdk.hpm_sdk_base, lib, root / "out", "p1", source="blank", pin_table=t, pin_selection=sel)
+            proj_pm = (pr.project_dir / "boards/wpie_big/pinmux.c").read_text(encoding="utf-8")
+            self.assertIn("IOC_PA06_FUNC_CTL_I2C0_SCL", proj_pm)
+            self.assertEqual((Path(lib.board_dir) / "pinmux.c").read_text(encoding="utf-8"), before)  # 板卡方案不被改动
+            self.assertEqual(find_project_board(pr.project_dir), pr.project_dir / "boards/wpie_big")
+
+
 class TestReadinessHonorsVSCodeSettings(unittest.TestCase):
     """回归：clangd.path / cortex-debug.openocdPath 已在 VS Code 指定时，卡片不应再报「注意」。"""
 
@@ -1448,6 +1515,190 @@ class TestReadinessHonorsVSCodeSettings(unittest.TestCase):
         tools[1].settings_path = hpm_ocd
         rows = {n: (s, d) for n, s, d in compute_readiness_summary(self._report(tools))}
         self.assertEqual(rows["OpenOCD"][0], "warn")
+
+
+def _git_ok() -> bool:
+    return shutil.which("git") is not None
+
+
+def _g(cwd: Path, *args: str) -> str:
+    import subprocess
+
+    env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+    r = subprocess.run(["git", "-c", "protocol.file.allow=always", *args], cwd=cwd, capture_output=True, text=True, env=env)
+    if r.returncode != 0:
+        raise RuntimeError(r.stderr)
+    return r.stdout.strip()
+
+
+class TestTeamLibsAndBoardGuards(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="tbx_teamlib_"))
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_guard_external_includes(self) -> None:
+        from core.hpm_board_lib import guard_external_includes
+
+        d = self.tmp / "b"
+        d.mkdir()
+        (d / "board.c").write_text('#include "board.h"\n#include "hpm_uart_drv.h"\n#include "referee.h"\nint x;\n', encoding="utf-8")
+        (d / "board.h").write_text("#pragma once\n", encoding="utf-8")
+        notes = guard_external_includes(d)
+        text = (d / "board.c").read_text(encoding="utf-8")
+        self.assertIn('#if __has_include("referee.h")', text)
+        self.assertNotIn('__has_include("hpm_uart_drv.h")', text)
+        self.assertTrue(notes)
+        self.assertEqual(guard_external_includes(d), [])  # 幂等
+        self.assertEqual(text.count("__has_include"), 1)
+
+    def test_eval_copy_detection(self) -> None:
+        from core.hpm_board_lib import looks_like_eval_copy
+
+        for name, board_name, want in (("hpm6750evk", "hpm6750evk", True), ("hpm6750new", "hpm6750evkmini", False), ("wpie_hpm6750evk", "hpm6750evk", True)):
+            d = self.tmp / name
+            d.mkdir()
+            (d / "board.h").write_text(f'#define BOARD_NAME "{board_name}"\n', encoding="utf-8")
+            self.assertEqual(looks_like_eval_copy(d), want, name)
+
+    @unittest.skipUnless(_git_ok(), "需要 git")
+    def test_plan_and_attach_as_submodule(self) -> None:
+        from core.hpm_teamlib import attach_team_libs, plan_team_libs
+
+        # 远程库
+        remote = self.tmp / "remote_lib"
+        (remote / "drv").mkdir(parents=True)
+        (remote / "drv" / "drv_a.c").write_text('#include "drv_a.h"\n#include "lib_config.h"\nint a;\n', encoding="utf-8")
+        (remote / "drv" / "drv_a.h").write_text('#include "FreeRTOS.h"\n', encoding="utf-8")
+        (remote / "drv" / "drv_unused.c").write_text("#error should not be compiled\n", encoding="utf-8")
+        _g(remote, "init", "-q", "-b", "dev")
+        _g(remote, "add", ".")
+        _g(remote, "commit", "-qm", "init")
+        # 参考仓库：子模块 mylib + CMake 工程 app/（config/lib_config.h）
+        ref = self.tmp / "ref_repo"
+        (ref / "app" / "config").mkdir(parents=True)
+        _g(ref, "init", "-q")
+        _g(ref, "submodule", "add", "-q", str(remote), "mylib")
+        (ref / "app" / "config" / "lib_config.h").write_text("#define X 1\n", encoding="utf-8")
+        (ref / "app" / "CMakeLists.txt").write_text(
+            "find_package(hpm-sdk REQUIRED HINTS $ENV{HPM_SDK_BASE})\nproject(x)\nsdk_inc(config)\nsdk_inc(../mylib/drv)\nsdk_app_src(../mylib/drv/drv_a.c)\n",
+            encoding="utf-8",
+        )
+        plan = plan_team_libs(ref / "app")
+        self.assertEqual(list(plan.libs), ["mylib"])
+        self.assertEqual(plan.sources, ["mylib/drv/drv_a.c"])
+        self.assertIn("lib_config.h", plan.config_headers)
+        self.assertTrue(plan.needs_freertos)
+        self.assertEqual(plan.libs["mylib"].branch, "dev")
+        # 新工程
+        repo = self.tmp / "new"
+        proj = repo
+        proj.mkdir()
+        (proj / "CMakeLists.txt").write_text("find_package(hpm-sdk REQUIRED HINTS $ENV{HPM_SDK_BASE})\nproject(n)\n", encoding="utf-8")
+        lines, notes = attach_team_libs(plan, repo, proj)
+        self.assertIn("sdk_app_src(mylib/drv/drv_a.c)", lines)
+        self.assertIn("sdk_inc(team_config)", lines)
+        self.assertTrue((proj / "team_config" / "lib_config.h").is_file())
+        self.assertTrue((repo / "mylib" / "drv" / "drv_unused.c").is_file())  # 整个库都带上，只是不编译
+        gm = (repo / ".gitmodules").read_text(encoding="utf-8")
+        self.assertIn('[submodule "mylib"]', gm)
+        self.assertIn("branch = dev", gm)
+        status = _g(repo, "submodule", "status")
+        self.assertIn(_g(remote, "rev-parse", "HEAD"), status)
+        # 可以重新拉取：远程新提交后 update --remote 能拿到
+        (remote / "drv" / "new.c").write_text("int n;\n", encoding="utf-8")
+        _g(remote, "add", ".")
+        _g(remote, "commit", "-qm", "more")
+        _g(repo, "submodule", "update", "--remote", "mylib")
+        self.assertTrue((repo / "mylib" / "drv" / "new.c").is_file())
+        # 参考仓库的子模块没有被动过（仍指向第一次提交）
+        self.assertFalse((ref / "mylib" / "drv" / "new.c").exists())
+
+
+class TestBuildSummaryFormat(unittest.TestCase):
+    """编译任务的固定输出格式：成功一行 0 error / N warning，失败逐行列出 error。"""
+
+    def _run(self, inner: str) -> tuple[int, str]:
+        import subprocess
+
+        from core.vscode_workspace import ps_build_command
+
+        d = Path(tempfile.mkdtemp(prefix="tbx_fmt_"))
+        try:
+            (d / "build" / "output").mkdir(parents=True)
+            (d / "build" / "output" / "demo.elf").write_bytes(b"x" * 4096)
+            cmd = ps_build_command(inner, "build/output/demo.elf", "T")
+            self.assertNotIn("|", cmd)
+            self.assertNotIn('"', cmd)
+            r = subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd], cwd=d, capture_output=True)
+            out = r.stdout.decode("gbk", errors="replace")
+            self.assertTrue((d / "build" / "last_build.log").is_file())
+            return r.returncode, out
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    @unittest.skipUnless(os.name == "nt", "需要 Windows PowerShell")
+    def test_success_one_line(self) -> None:
+        rc, out = self._run("cmd /c 'echo a.c:1:1: warning: w1 & echo a.c:1:1: warning: w1 & echo b.c:2:2: warning: w2 & exit 0'")
+        self.assertEqual(rc, 0)
+        ok = [ln for ln in out.splitlines() if ln.startswith("[OK]")]
+        self.assertEqual(len(ok), 1)
+        self.assertIn("0 error，2 warning", ok[0])  # 重复的 warning 只算一次
+        self.assertIn("demo.elf 4 KB", ok[0])
+        self.assertNotIn("warning: w1", out)  # 成功时不刷屏
+
+    @unittest.skipUnless(os.name == "nt", "需要 Windows PowerShell")
+    def test_failure_lists_errors(self) -> None:
+        rc, out = self._run(
+            "cmd /c 'echo m.c:3:1: error: e1 1>&2 & echo m.c:3:1: error: e1 1>&2 & echo b.c:5:2: fatal error: x.h: No such file 1>&2 "
+            "& echo ld.exe: a.o: undefined reference to foo & echo a.c:1:1: warning: w & exit 1'"
+        )
+        self.assertEqual(rc, 1)
+        lines = out.splitlines()
+        head = next(ln for ln in lines if ln.startswith("[FAIL]"))
+        self.assertIn("3 error，1 warning", head)
+        i = lines.index(head)
+        self.assertEqual(lines[i + 1].strip(), "m.c:3:1: error: e1")
+        self.assertEqual(lines[i + 2].strip(), "b.c:5:2: fatal error: x.h: No such file")
+        self.assertIn("undefined reference to foo", lines[i + 3])
+        self.assertNotIn("warning: w", out)
+
+    @unittest.skipUnless(os.name == "nt", "需要 Windows PowerShell")
+    def test_early_return_and_unknown_failure(self) -> None:
+        rc, out = self._run("if ($true) { cmd /c 'echo CMake Error at x:1: & echo   detail line & exit 2'; if ($LASTEXITCODE -ne 0) { return } }; cmd /c 'echo NOT_RUN'")
+        self.assertEqual(rc, 2)
+        self.assertIn("[FAIL] T：1 error", out)
+        self.assertIn("detail line", out)
+        self.assertNotIn("NOT_RUN", out)
+        rc, out = self._run("cmd /c 'echo weird & exit 7'")
+        self.assertEqual(rc, 7)
+        self.assertIn("没有识别到 error 行", out)
+        self.assertIn("weird", out)
+
+    @unittest.skipUnless(os.name == "nt", "需要 Windows PowerShell")
+    def test_moved_project_resets_build_dir(self) -> None:
+        import subprocess
+
+        from core.vscode_workspace import ps_stale_build_guard
+
+        d = Path(tempfile.mkdtemp(prefix="tbx_mv_"))
+        try:
+            bd = d / "build"
+            bd.mkdir()
+            cache = bd / "CMakeCache.txt"
+            cmd = ps_stale_build_guard("build") + "Write-Host done"
+            # 同一位置（大小写、斜杠不同也算同一位置）：不删
+            cache.write_text(f"CMAKE_HOME_DIRECTORY:INTERNAL={d.as_posix().lower()}\n", encoding="utf-8")
+            subprocess.run(["powershell.exe", "-NoProfile", "-Command", cmd], cwd=d, capture_output=True)
+            self.assertTrue(cache.is_file())
+            # 工程被移动过：删掉旧构建目录
+            cache.write_text("CMAKE_HOME_DIRECTORY:INTERNAL=C:/old/place/proj\n", encoding="utf-8")
+            r = subprocess.run(["powershell.exe", "-NoProfile", "-Command", cmd], cwd=d, capture_output=True)
+            self.assertFalse(bd.exists())
+            self.assertIn("done", r.stdout.decode("gbk", errors="replace"))
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
 
 
 if __name__ == "__main__":

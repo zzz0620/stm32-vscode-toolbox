@@ -34,6 +34,7 @@ from core.vscode_workspace import (
     merge_vscode_tasks_file,
     openocd_program_cmd,
     ps_build_command,
+    ps_stale_build_guard,
     ps_quote,
     resolve_layout,
     shell_task,
@@ -440,7 +441,8 @@ def generate_hpm_vscode_project_config(
     # 首次编译（还没有 build.ninja）时先自动配置，新建工程后直接 Ctrl+Shift+B 即可
     build_cmd = (
         env_prefix
-        + f"if (-not (Test-Path -LiteralPath '{build_dir_rel}/build.ninja')) {{ {configure_core}; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }} }}; "
+        + ps_stale_build_guard(build_dir_rel)
+        + f"if (-not (Test-Path -LiteralPath '{build_dir_rel}/build.ninja')) {{ {configure_core}; if ($LASTEXITCODE -ne 0) {{ return }} }}; "
         + f"cmake --build {build_dir_rel}"
     )
     new_tasks = [
@@ -470,12 +472,16 @@ def generate_hpm_vscode_project_config(
         c1 = Path(secondary_core_dir).resolve()
         c1_cwd = _ws_path(layout, str(c1))
         c1_defs = [d for d in cmake_defs if not d.startswith(("-DHPM_BUILD_TYPE=", "-DCMAKE_BUILD_TYPE="))]
+        c1_cfg = f"cmake -G Ninja {' '.join(ps_quote(d) for d in c1_defs)}"
         if custom_board_dir and not board_search:
-            c1_defs.append(f"-DBOARD_SEARCH_PATH={to_posix(str(Path(custom_board_dir).parent.resolve()))}")
-        c1_cfg = f"cmake -G Ninja {' '.join(ps_quote(d) for d in c1_defs)} -B build -S ."
+            # 相对 core1 目录的板卡路径，运行时再换成绝对路径：工程文件夹移动后仍然有效
+            rel_boards = Path(os.path.relpath(Path(custom_board_dir).parent.resolve(), c1)).as_posix()
+            c1_cfg += f" ('-DBOARD_SEARCH_PATH=' + (Resolve-Path -LiteralPath {ps_quote(rel_boards)}).Path.Replace('\\', '/'))"
+        c1_cfg += " -B build -S ."
         c1_build = (
             env_prefix
-            + f"if (-not (Test-Path -LiteralPath 'build/build.ninja')) {{ {c1_cfg}; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }} }}; "
+            + ps_stale_build_guard("build")
+            + f"if (-not (Test-Path -LiteralPath 'build/build.ninja')) {{ {c1_cfg}; if ($LASTEXITCODE -ne 0) {{ return }} }}; "
             + "cmake --build build"
         )
         new_tasks.append(

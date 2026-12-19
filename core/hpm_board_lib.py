@@ -76,6 +76,25 @@ class BoardCandidate:
         return Path(self.path).name
 
 
+def board_source_hash(d: Path | str) -> str:
+    """板卡目录内容指纹（pinmux.c/h + board.c/h），用来判断同一块板子是否已经导入过。"""
+    h = hashlib.sha1()
+    for f in ("pinmux.c", "pinmux.h", "board.c", "board.h"):
+        p = Path(d) / f
+        if p.is_file():
+            h.update(p.read_bytes().replace(b"\r\n", b"\n"))
+    return h.hexdigest()
+
+
+def find_library_board_by_source(src: Path | str) -> Optional[HpmBoard]:
+    """方案库里由同一份板卡文件导入的方案（按导入时记录的内容指纹匹配）。"""
+    want = board_source_hash(src)
+    for b in list_library_boards():
+        if read_board_note(b.board_dir).get("source_hash") == want:
+            return b
+    return None
+
+
 def _is_board_dir(d: Path) -> bool:
     return (d / "pinmux.c").is_file() and (d / "board.c").is_file() and (d / "board.h").is_file()
 
@@ -100,15 +119,57 @@ def detect_board_soc(board_dir: Path | str) -> str:
     return ""
 
 
+def looks_like_eval_copy(board_dir: Path | str) -> bool:
+    """板卡目录是不是 SDK 评估板的原样副本：目录名（去掉 wpie_ 前缀）形如 hpm6750evk，且 board.h 的 BOARD_NAME 就是它。
+
+    SES 工程的 sdk_support/boards/ 里通常同时放着评估板和战队板，评估板那份并没有被编译。
+    """
+    d = Path(board_dir)
+    src = read_board_note(d).get("source") or ""
+    name = (Path(src).name if src else d.name).lower()
+    name = name[5:] if name.startswith("wpie_") else name
+    return bool(re.fullmatch(r"hpm\w*evk\w*", name)) and _board_h_name(d).lower() == name
+
+
+def _ses_compiled_boards(sdk_support_boards: Path, cache: dict[Path, Optional[set[str]]]) -> Optional[set[str]]:
+    """SES 工程 sdk_support/boards/ 下真正被编译的板卡目录名；不是 SES 工程或解析失败时返回 None（不过滤）。"""
+    key = sdk_support_boards.resolve()
+    if key in cache:
+        return cache[key]
+    names: Optional[set[str]] = None
+    proj = key.parent.parent
+    try:
+        emps = sorted(proj.glob("*.emProject"))
+    except OSError:
+        emps = []
+    if emps:
+        from core.hpm_support import parse_emproject
+
+        names = set()
+        for emp in emps:
+            try:
+                info = parse_emproject(emp, config_name="Debug")
+            except Exception:  # noqa: BLE001
+                continue
+            for s in info.source_files:
+                sp = Path(s)
+                if sp.parent.parent.name.lower() == "boards":
+                    names.add(sp.parent.name.lower())
+    cache[key] = names
+    return names
+
+
 def find_board_dirs(root: Path | str, max_depth: int = 6, sdk_board_names: set[str] | None = None) -> list[BoardCandidate]:
     """在目录树中查找板卡目录（含 pinmux.c + board.c + board.h），内容相同的副本合并为一项。
 
-    hpm_sdk 自带的评估板（名字与 SDK 板卡相同）不计入。
+    不计入：hpm_sdk 自带的评估板（名字与 SDK 板卡相同）、SES 工程 sdk_support/boards/ 里没有被编译的板卡、
+    评估板的原样副本（目录名与 board.h 的 BOARD_NAME 都是 hpmXXXXevk）。
     """
     root = Path(root)
     sdk_names = {n.lower() for n in (sdk_board_names or set())}
     found: dict[str, BoardCandidate] = {}
     base_depth = len(root.parts)
+    ses_cache: dict[Path, Optional[set[str]]] = {}
     for d, subs, _files in os.walk(root):
         dp = Path(d)
         if len(dp.parts) - base_depth >= max_depth:
@@ -116,12 +177,13 @@ def find_board_dirs(root: Path | str, max_depth: int = 6, sdk_board_names: set[s
         subs[:] = [s for s in subs if s not in _SKIP_SCAN and not _BUILD_DIR_RE.match(s) and s != "hpm_sdk"]
         if not _is_board_dir(dp) or dp.name.lower() in sdk_names:
             continue
-        h = hashlib.sha1()
-        for f in ("pinmux.c", "pinmux.h", "board.c", "board.h"):
-            p = dp / f
-            if p.is_file():
-                h.update(p.read_bytes())
-        key = h.hexdigest()
+        if dp.parent.name.lower() == "boards" and dp.parent.parent.name.lower() == "sdk_support":
+            used = _ses_compiled_boards(dp.parent, ses_cache)
+            if used is not None and dp.name.lower() not in used:
+                continue
+        if looks_like_eval_copy(dp):
+            continue
+        key = board_source_hash(dp)
         if key in found:
             found[key].duplicates.append(str(dp))
             continue
@@ -178,6 +240,37 @@ def _external_includes(board_dir: Path) -> list[str]:
             if m and not m.group(1).startswith(_SDK_HEADER_PREFIXES):
                 out.append(f"{f}: {m.group(1)}")
     return out
+
+
+_GUARD_MARK = "toolbox: 战队库头文件，工程里没有时跳过"
+
+
+def guard_external_includes(board_dir: Path | str) -> list[str]:
+    """板卡代码里 #include 的战队库头文件（referee.h 等）改成 __has_include 保护：
+    工程带了这些库时照常包含，没带（空白工程）时跳过，不再因为找不到头文件而编译失败。"""
+    board_dir = Path(board_dir)
+    notes: list[str] = []
+    for f in ("board.c", "board.h", "pinmux.c", "pinmux.h"):
+        p = board_dir / f
+        if not p.is_file():
+            continue
+        src = p.read_text(encoding="utf-8", errors="surrogateescape")
+        nl = "\r\n" if "\r\n" in src else "\n"
+        lines = src.replace("\r\n", "\n").split("\n")
+        out: list[str] = []
+        hit: list[str] = []
+        for i, line in enumerate(lines):
+            m = re.match(r'\s*#\s*include\s+"([^"]+)"', line)
+            prev = out[-1] if out else ""
+            if m and not m.group(1).startswith(_SDK_HEADER_PREFIXES) and not (board_dir / m.group(1)).is_file() and _GUARD_MARK not in prev:
+                out += [f'#if __has_include("{m.group(1)}") /* {_GUARD_MARK} */', line, "#endif"]
+                hit.append(m.group(1))
+            else:
+                out.append(line)
+        if hit:
+            p.write_text(nl.join(out), encoding="utf-8", errors="surrogateescape", newline="")
+            notes.append(f"{f}：{', '.join(hit)} 改为「有才包含」（__has_include），不带战队库的工程也能编译")
+    return notes
 
 
 # hpm_sdk 改名的符号：(旧名, 新名, 新名所在的头文件)。只在目标 SDK 没有旧名、有新名时替换
@@ -281,9 +374,7 @@ def import_board_dir(
             if cur and cur.group(2) != probe:
                 y.write_text(yt[: cur.start(2)] + probe + yt[cur.end(2):], encoding="utf-8", newline="")
                 notes.append(f"下载器按原 SES 工程的调试配置设为 {probe}")
-        ext = _external_includes(tmp)
-        if ext:
-            notes.append("板卡代码引用了战队库头文件，只能在包含这些库的工程里编译：\n    " + "\n    ".join(ext))
+        notes += guard_external_includes(tmp)
         if dest.exists():
             shutil.rmtree(dest)
         os.replace(tmp, dest)
@@ -293,6 +384,7 @@ def import_board_dir(
     b = _board_in_dir(dest, custom=True)
     if b is None:
         raise RuntimeError(f"导入后仍无法识别板卡 {dest}")
+    write_board_note(dest, {"source": str(src), "source_hash": board_source_hash(src)})
     return ImportResult(b, notes)
 
 
@@ -403,6 +495,8 @@ __all__ = [
     "save_prefs",
     "unique_board_name",
     "board_hpmpc",
+    "board_source_hash",
+    "find_library_board_by_source",
     "create_board_from_sdk",
     "detect_board_soc",
     "find_board_dirs",

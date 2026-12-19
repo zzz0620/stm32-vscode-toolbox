@@ -64,6 +64,9 @@ QPushButton#PrimaryBtn { background-color: #0969DA; border: 1px solid #0969DA; c
 QPushButton#PrimaryBtn:hover { background-color: #0860CA; }
 QPushButton#PrimaryBtn:disabled { background-color: #8CB9EE; border-color: #8CB9EE; }
 QPushButton#DangerBtn { background-color: #FFFFFF; border: 1px solid #CF222E; color: #CF222E; }
+QPushButton#ModeBtn { padding: 8px 18px; font-weight: 600; background-color: #F6F8FA; color: #57606A; }
+QPushButton#ModeBtn:checked { background-color: #DDF4FF; border: 2px solid #0969DA; color: #0969DA; }
+QPushButton#ModeBtn:hover:!checked { background-color: #EEF1F4; }
 QPushButton#DangerBtn:hover { background-color: #FFEBE9; }
 QLineEdit, QComboBox, QPlainTextEdit { border: 1px solid #D0D7DE; border-radius: 4px; padding: 4px 6px; background-color: #FFFFFF; }
 QLineEdit:focus, QComboBox:focus, QPlainTextEdit:focus { border-color: #0969DA; }

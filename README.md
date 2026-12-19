@@ -1,4 +1,4 @@
-# STM32 & HPM VS Code Toolbox (v1.7.0)
+# STM32 & HPM VS Code Toolbox (v1.7.1)
 
 面向 STM32 与先楫 HPM6750 等 RISC-V 开发者 / 机器人战队的桌面配置与迁移工具（Python 3.11+ / PySide6）。用于部署「VS Code + CMake + GCC + Ninja + clangd + OpenOCD + 调试器」开发环境、多板 Monorepo 统一配置、旧 Keil 工程迁移，以及用 VS Code 替代 SEGGER Embedded Studio 开发 HPM 芯片。
 
@@ -25,6 +25,8 @@
 
 4. **体感配置、快捷键与战队预设**
    - 11 项全局 `settings.json` 配置，附实际效果、当前状态与应用前变更预览；写入时原位修改，保留原文件注释与排版（结构特殊无法原位修改时会提前提示）。
+   - 固定的编译输出：成功只显示一行「0 error，N warning，固件大小」，失败时逐行列出 error（可在问题面板点击跳转），完整日志在 `build/last_build.log`。
+   - 工程文件夹可以随意移动或改名：路径全部是相对路径，编译时发现构建目录是在旧位置创建的会自动重新配置。
    - 统一快捷键：编译 / 编译并烧录 / 编译 + 烧录 + 调试，STM32 与 HPM 工程通用（默认 F7 / F8 / F5），按键可改，写入前检查与你自己的绑定、VS Code 默认快捷键、已装插件快捷键的冲突；战队预设导入导出（不含密钥）。
    - 这里填写的工具路径是全局唯一来源，其他页面统一读取。
 
@@ -32,7 +34,7 @@
    - **CubeMX CMake**：按 CMake 语法解析 `CMakeLists.txt` 后追加业务源码 / 头文件目录（保留注释与换行风格，写前自检）；生成 `.clangd`；生成或合并 `.vscode/{settings,tasks,launch}.json`，默认保留用户已有任务与调试配置。支持多板 Monorepo（`cmake.sourceDirectory` 自动升级为数组）与团队零硬编码模式（`${config:...}` 占位符）。一键试编（首次自动执行 configure）+ `clangd --check` 验收；平级共享库 `.clangd` 上下文切换。
    - **Flash/RAM 与 H7 审计**：按 ELF 头（含大小端）识别 ARM / RISC-V，自动选用 `*_FLASH.ld`，存储区占用率 + Top 25 符号；仅在链接脚本含 DTCMRAM / RAM_D2 时执行 H7 DMA 风险审计；`.ram_d2` 段一键补入（只在 SECTIONS 块内修改）。
    - **固件烧录与急救**：`.elf/.hex/.bin` 烧录（路径含空格也可）、Connect Under Reset、读取芯片信息、全片擦除（遍历全部 Flash bank）。
-   - **先楫 HPM**：板卡列表与编译类型直接读取所选 hpm_sdk（`boards/*/<板卡>.yaml`、`cmd_params.yaml`，与官方 start_gui 同一套规则），配置任务显式传 `HPM_BUILD_TYPE`（默认 `flash_xip` / `flash_sdram_xip`，不再落到只能在 RAM 中运行的 `ram`）；hpm_sdk CMake 工程生成 / 合并 VS Code 配置（支持团队模式与 Monorepo，首次 `Ctrl+Shift+B` 自动执行 CMake 配置）；**新建工程流程**：① 板卡方案（战队自己的板卡目录，含默认引脚分配；可扫描战队工程一键导入，没有 yaml / cfg 的老 SES 板卡目录自动补齐，也可以评估板为底新建）→ ② 引脚文件（先楫官方 HPM Pinmux Tool 的 `.hpmpc`，可一键在 VS Code 插件中编辑，套用时只重新生成 CAN/UART/SPI/I2C/PWM/USB/GPTMR 的 `init_xxx_pins()`，GPIO 与手改内容保留）→ ③ 来源（空白 / SDK 例程 / 战队工程：CMake 工程直接复制，引用的 robofusionlib 等子模块按记录的 commit 自动找齐；老 SES 双核工程 `.emProject` 自动转换为 CMake 工程）→ ④ 中间件（FreeRTOS / CherryUSB CDC / hpm_math 软件实现）→ 生成。板卡复制进工程 `boards/`，CMakeLists 自带 `BOARD` 与 `BOARD_SEARCH_PATH`，提交 Git 后队友直接能编；老 SES `.emProject` 方案 1（展开 `$(ProjectDir)` 等宏与自定义 `macros`，无法展开的条目会列出提示）。
+   - **先楫 HPM**：板卡列表与编译类型直接读取所选 hpm_sdk（`boards/*/<板卡>.yaml`、`cmd_params.yaml`，与官方 start_gui 同一套规则），配置任务显式传 `HPM_BUILD_TYPE`（默认 `flash_xip` / `flash_sdram_xip`，不再落到只能在 RAM 中运行的 `ram`）；hpm_sdk CMake 工程生成 / 合并 VS Code 配置（支持团队模式与 Monorepo，首次 `Ctrl+Shift+B` 自动执行 CMake 配置）；**新建工程**（两种模式）：新建 = 选板卡 → 在工具箱内置的引脚表里改引脚（下拉框只列出该芯片能接的引脚，重复占用标红）→ 选空白或例程、勾中间件 → 生成；复刻 = 选一个战队工程文件夹 → 生成（板卡、下载器、编译类型、战队库全部自动识别）。底层流程：① 板卡方案（战队自己的板卡目录，含默认引脚分配；可扫描战队工程一键导入，没有 yaml / cfg 的老 SES 板卡目录自动补齐，也可以评估板为底新建）→ ② 引脚文件（先楫官方 HPM Pinmux Tool 的 `.hpmpc`，可一键在 VS Code 插件中编辑，套用时只重新生成 CAN/UART/SPI/I2C/PWM/USB/GPTMR 的 `init_xxx_pins()`，GPIO 与手改内容保留）→ ③ 来源（空白 / SDK 例程 / 战队工程：CMake 工程直接复制，引用的 robofusionlib 等子模块按记录的 commit 自动找齐；老 SES 双核工程 `.emProject` 自动转换为 CMake 工程）→ ④ 中间件（FreeRTOS / CherryUSB CDC / hpm_math 软件实现）→ ⑤ 可选「附带战队库」（按参考工程实际编译的文件加入 robofusionlib 等，作为 git 子模块带 `.gitmodules`，可 `git submodule update --remote` 重新拉取）与「把 SDK 库复制进工程」（官方 localize_sdk.py，裁剪后约 10 MB）→ 生成。板卡复制进工程 `boards/`，CMakeLists 自带 `BOARD` 与 `BOARD_SEARCH_PATH`，提交 Git 后队友直接能编；老 SES `.emProject` 方案 1（展开 `$(ProjectDir)` 等宏与自定义 `macros`，无法展开的条目会列出提示）。
    - **旧 Keil 迁移**：解析 `.uvprojx`（多 Target、排除不参与编译的文件）；模式 A 零侵入 `.clangd`；模式 B 迁入 CMake（跨目录自动换算相对路径）；Keil → GCC 兼容体检（先去除注释再扫描）；CMSIS-DSP 编库：编译 Pack 自带的分组聚合源文件（FFT、矩阵、滤波等全部函数），ABI 取自工程真实编译参数，识别不出内核时报错而不是默认 M4。
 
 6. **备份回滚与实时日志**
@@ -74,8 +76,11 @@
 │   ├── hpm_board.py           # 读取 hpm_sdk 板卡 / 例程 / 编译类型 yaml
 │   ├── hpm_board_lib.py       # 板卡方案库：导入 / 扫描 / 补齐 yaml 与 cfg / 套用引脚文件
 │   ├── hpm_pinmux.py          # .hpmpc（新旧两种格式）→ pinmux.c / pinmux.h
+│   ├── hpm_pintable.py        # 引脚表：SoC 可选引脚、冲突检查、生成工程板卡的 pinmux.c
 │   ├── hpm_project.py         # 新建工程：板卡复制、中间件开关、战队模板与子模块
 │   ├── hpm_ses_convert.py     # 老 SES 工程（.emProject + sdk_support）→ CMake 工程
+│   ├── hpm_teamlib.py         # 战队库：按参考工程选文件、配置头文件、登记为 git 子模块
+│   ├── hpm_localize.py        # 把 SDK 库复制进工程（官方 localize_sdk.py + 裁剪未用中间件）
 │   └── project_migrator.py    # 兼容层（转发导出上述模块）
 ├── ui/
 │   ├── main_window.py         # 主窗口骨架、日志区、关窗流程

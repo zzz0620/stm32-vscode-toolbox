@@ -48,6 +48,7 @@ class PinSel:
     label: str = ""
     pad_ctls: dict = field(default_factory=dict)
     next_ioc: str = ""  # BIOC / PIOC 第二级复用信号的宏后缀，例如 SOC_PZ_04
+    moved_from: str = ""  # 引脚表把信号从原引脚改到新引脚时的原引脚：沿用原引脚的 LOOP_BACK / PAD_CTL 设置
 
 
 @dataclass
@@ -378,7 +379,14 @@ def _console_uart(board_dir: Path) -> str:
     return m.group(1) if m else ""
 
 
-def generate_pinmux(hpmpc: HpmpcFile, board_dir: Path | str, sdk_base: Path | str, board_soc: str = "") -> PinmuxResult:
+def generate_pinmux(
+    hpmpc: HpmpcFile,
+    board_dir: Path | str,
+    sdk_base: Path | str,
+    board_soc: str = "",
+    clear_funcs: Optional[set[str]] = None,
+) -> PinmuxResult:
+    """clear_funcs：原来有、这次一个引脚都不分配的外设函数，生成空函数体（board.c 仍会调用它们）。"""
     board_dir = Path(board_dir)
     if board_soc and hpmpc.soc and hpmpc.soc != board_soc.upper():
         raise ValueError(f"引脚文件的芯片是 {hpmpc.soc}，板卡方案的芯片是 {board_soc}，不能混用")
@@ -456,16 +464,22 @@ def generate_pinmux(hpmpc: HpmpcFile, board_dir: Path | str, sdk_base: Path | st
                     lines.append(f"        // {stmt};  /* 原 pinmux.c 中已注释，保持 */")
                     res.kept_commented.append(f"{p.pad} {p.signal}")
                     continue
+                moved_key = (p.moved_from, p.signal) if p.moved_from else None
                 if key in old.active:
                     extra = old.active[key]
+                elif moved_key in old.active:
+                    extra = old.active[moved_key]
                 elif _loop_back(p.pad_ctls):
                     extra = " | IOC_PAD_FUNC_CTL_LOOP_BACK_SET(1)"
                 else:
                     extra = _default_extra(p.group, p.signal)
                 lines.append(f"        {stmt}{extra};")
                 if key not in old.active:
-                    res.added.append(f"{p.pad} → {p.signal}" + (f"（{p.label}）" if p.label else ""))
-                ctls = list(old.pad_ctl.get(p.pad) or [])
+                    if p.moved_from:
+                        res.added.append(f"{p.signal}：{p.moved_from} → {p.pad}" + (f"（{p.label}）" if p.label else ""))
+                    else:
+                        res.added.append(f"{p.pad} → {p.signal}" + (f"（{p.label}）" if p.label else ""))
+                ctls = list(old.pad_ctl.get(p.moved_from or p.pad) or []) if (p.moved_from and key not in old.active) else list(old.pad_ctl.get(p.pad) or [])
                 if not ctls:
                     expr, warns = _pad_ctl_from_hpmpc(p.pad_ctls, soc)
                     ctls = [expr] if expr else []
@@ -492,11 +506,19 @@ def generate_pinmux(hpmpc: HpmpcFile, board_dir: Path | str, sdk_base: Path | st
         bodies[fname] = "\n".join(lines)
         res.generated_functions.append(fname)
 
+    moved_away = {(p.moved_from, p.signal) for p in hpmpc.pins if p.moved_from}
+    # 原来有、这次一个引脚都不分配的外设函数：保留函数签名，函数体为空
+    for fname in sorted(clear_funcs or ()):
+        if fname in bodies or fname not in old.functions:
+            continue
+        params = old.prototypes.get(fname) or "void"
+        bodies[fname] = f"void {fname}({params})\n{{\n    /* 引脚表中没有分配任何引脚 */\n    (void){params.split('*')[-1].strip() if '*' in params else '0'};\n}}"
+        res.generated_functions.append(fname)
     # 被重新生成的函数里，原来有、现在没有的引脚
     regen_groups = {g for g, (f, _t) in PERIPH_FUNCS.items() if f in bodies}
     for (pad, sig) in sorted(old.active):
         grp = re.match(r"[A-Z]+", sig).group(0) if re.match(r"[A-Z]+", sig) else ""
-        if grp in regen_groups and (pad, sig) not in new_keys:
+        if grp in regen_groups and (pad, sig) not in new_keys and (pad, sig) not in moved_away:
             res.removed.append(f"{pad} {sig}")
 
     kept = [f for f in old.func_order if f not in bodies]

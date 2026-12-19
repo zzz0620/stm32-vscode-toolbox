@@ -261,6 +261,90 @@ def plan_team_template(template_dir: Path | str, lib_dirs: Iterable[Path | str] 
     return plan
 
 
+def find_project_board(path: Path | str) -> Optional[Path]:
+    """工程自带的板卡目录：SES 工程编译的 sdk_support/boards/<板卡>，或 CMake 工程里的 <板卡>/<板卡>.yaml（含 boards/ 子目录）。"""
+    p = Path(path)
+    emp = find_ses_main_project(p)
+    if emp is not None:
+        try:
+            from core.hpm_support import parse_emproject
+
+            info = parse_emproject(emp, config_name="Debug")
+        except Exception:  # noqa: BLE001
+            return None
+        for s in info.source_files:
+            sp = Path(s)
+            if sp.name.lower() == "pinmux.c" and sp.parent.parent.name.lower() == "boards":
+                return sp.parent
+        return None
+    root = p if p.is_dir() else p.parent
+    for cand in [*sorted(root.iterdir()), *(sorted((root / "boards").iterdir()) if (root / "boards").is_dir() else [])]:
+        if cand.is_dir() and (cand / f"{cand.name}.yaml").is_file() and (cand / "pinmux.c").is_file():
+            return cand
+    return None
+
+
+def discover_lib_dirs(template_dir: Path | str, tops: Iterable[str], max_dirs: int = 800) -> list[Path]:
+    """在模板仓库附近（同级仓库及其子目录）找包含这些战队库的仓库，用来补齐没拉取的子模块。"""
+    tops = [x for x in tops if x]
+    if not tops:
+        return []
+    t = Path(template_dir).resolve()
+    repo = t.parent
+    roots = [repo.parent, repo.parent.parent]
+    seen: set[Path] = {repo}
+    out: list[Path] = []
+    scanned = 0
+
+    def has_lib(d: Path) -> bool:
+        for top in tops:
+            lib = d / top
+            try:
+                if lib.is_dir() and any(lib.iterdir()):
+                    return True
+            except OSError:
+                continue
+        return False
+
+    for root in roots:
+        try:
+            level1 = [c for c in sorted(root.iterdir()) if c.is_dir() and not c.name.startswith(".")]
+        except OSError:
+            continue
+        for c in level1:
+            try:
+                subs = [g for g in sorted(c.iterdir()) if g.is_dir() and not g.name.startswith(".")]
+            except OSError:
+                subs = []
+            for d in (c, *subs):
+                scanned += 1
+                if scanned > max_dirs:
+                    return out
+                rd = d.resolve()
+                if rd in seen:
+                    continue
+                seen.add(rd)
+                try:
+                    if has_lib(d):
+                        out.append(d)
+                except OSError:
+                    continue
+    return out
+
+
+def template_needed_libs(template_dir: Path | str) -> list[str]:
+    """CMake 模板引用的 ../<目录> 顶层名字。"""
+    t = Path(template_dir)
+    if not (t / "CMakeLists.txt").is_file():
+        return []
+    tops = []
+    for r in _template_refs(t):
+        parts = [x for x in r.split("/") if x]
+        if len(parts) >= 2 and parts[0] == ".." and parts[1] != ".." and parts[1] not in tops:
+            tops.append(parts[1])
+    return tops
+
+
 def _copy_tree(src: Path, dst: Path) -> None:
     def ignore(d: str, names: list[str]) -> set[str]:
         return {n for n in names if n in _SKIP_COPY or _BUILD_DIR_RE.match(n)}
@@ -307,10 +391,15 @@ def create_project(
     lib_dirs: Iterable[Path | str] = (),
     middleware: Iterable[str] = (),
     ses_config: str = "Debug",
+    pin_table=None,  # core.hpm_pintable.PinTable：引脚表（为 None 或未修改时沿用板卡方案的引脚）
+    pin_selection: Optional[dict] = None,
+    team_libs=None,  # core.hpm_teamlib.TeamLibPlan：新建工程时附带的战队库（按参考工程编译的文件）
 ) -> NewProjectResult:
     sdk = Path(sdk_base)
     name = validate_project_name(name)
     mw = [m for m in middleware if m in MIDDLEWARES]
+    if team_libs is not None and source != "template" and team_libs.needs_freertos and "freertos" not in mw:
+        mw.append("freertos")
     dest_parent = Path(dest_parent)
     repo = dest_parent / name
     if repo.exists() and any(repo.iterdir()):
@@ -337,6 +426,8 @@ def create_project(
                 shutil.rmtree(tmp, ignore_errors=True)
         proj = repo / proj_tmp.relative_to(tmp)
         notes += [f"已把 SES 工程 {ses_emp.name}（{ses_config}）转换为 CMake 工程", *conv, *[f"[注意] {w}" for w in plan_s.warnings]]
+        siblings = {d.relative_to(plan_s.common_root).as_posix(): d for d in plan_s.copy_dirs if d != plan_s.project_dir}
+        notes += _register_submodules(repo, siblings)
         result_bt = plan_s.core0.build_type
         c1 = next((d for d in (proj / "core1", proj / "core1_cmake") if (d / "CMakeLists.txt").is_file()), None) if plan_s.core1 else None
         m = re.search(r"probes[/\\](\w+)\.cfg", plan_s.core0.info.openocd_cmdline or "")
@@ -380,6 +471,7 @@ def create_project(
             if tmp.exists():
                 shutil.rmtree(tmp, ignore_errors=True)
         proj = repo / plan.template_dir.name
+        notes += _register_submodules(repo, dict(plan.sibling_sources))
     elif source == "sample":
         if sample is None:
             raise ValueError("请选择 SDK 例程")
@@ -388,13 +480,30 @@ def create_project(
         proj = create_hpm_project(sdk, dest_parent, name, None)
         (proj / "src" / "main.c").write_text(_main_c(set(mw)), encoding="utf-8", newline="\n")
 
+    # 引脚表有修改：改的是工程里的板卡副本，不动板卡方案库和 SDK
+    from core.hpm_pintable import apply_pin_table, selection_differs
+
+    pins_changed = pin_table is not None and pin_selection is not None and selection_differs(pin_table, pin_selection)
+    if pins_changed and not board.custom:
+        from core.hpm_board_lib import import_board_dir
+
+        conv = import_board_dir(board.board_dir, sdk, name=f"{board.name}_custom", dest_root=proj / "boards")
+        board = conv.board
+        notes.append(f"引脚与评估板不同：已把评估板 {Path(conv.board.board_dir).name} 复制为工程自己的板卡")
     # 板卡：复制进工程 boards/<板卡>/（SDK 评估板不复制，直接用 SDK 里的）
     if board.custom:
         dst = proj / "boards" / board.name
         if not dst.exists():
             _copy_tree(Path(board.board_dir), dst)
             (dst / ".toolbox_board.json").unlink(missing_ok=True)
+            # 有这个头文件时照常包含（带了战队库 / 复刻工程），没有时跳过；参考工程自己 task/ 里的头文件新工程也没有
+            from core.hpm_board_lib import guard_external_includes
+
+            notes += guard_external_includes(dst)
         notes.append(f"板卡 {board.name} 已复制到工程 boards/{board.name}/，可随工程提交 Git")
+        if pins_changed:
+            pr = apply_pin_table(pin_table, pin_selection, sdk, board_dir=dst)
+            notes.append("已按引脚表生成工程板卡的 pinmux.c：" + ("；".join(pr.added + [f"删除 {x}" for x in pr.removed]) or "无变化"))
         project_board = _board_in_dir(dst, custom=True) or board
     else:
         project_board = board
@@ -405,11 +514,45 @@ def create_project(
     for key in mw:
         if MIDDLEWARES[key].note:
             notes.append(f"{MIDDLEWARES[key].title}：{MIDDLEWARES[key].note}")
+    if team_libs is not None and source != "template":
+        from core.hpm_teamlib import attach_team_libs
+
+        lines, tl_notes = attach_team_libs(team_libs, repo, proj, soc=project_board.soc)
+        notes += tl_notes
+        _append_cmake_block(proj / "CMakeLists.txt", "战队库（与参考工程编译的文件一致）", lines)
     return NewProjectResult(proj, repo, project_board, notes, result_bt, result_probe, c1)
 
 
+def _register_submodules(repo: Path, copied: dict[str, Path]) -> list[str]:
+    """复刻时复制过来的兄弟目录里，原来是 git 子模块的，在新仓库里也登记为子模块（可以重新拉取）。"""
+    from core.hpm_teamlib import git_available, register_copied_libs
+
+    if not copied or not git_available():
+        return []
+    try:
+        return register_copied_libs(repo, copied)
+    except Exception as exc:  # noqa: BLE001  登记失败不影响编译：文件已经复制好了
+        return [f"[注意] 战队库登记为 git 子模块失败（文件已复制，可以编译）：{exc}"]
+
+
+def _append_cmake_block(cmake_path: Path, title: str, lines: list[str]) -> None:
+    """在 project() 之后插入一段带标记的 CMake 代码（放在用户代码之前，战队库头文件对 board.c 也可见）。"""
+    if not lines:
+        return
+    text = cmake_path.read_text(encoding="utf-8", errors="surrogateescape")
+    newline = "\r\n" if "\r\n" in text else "\n"
+    text = text.replace("\r\n", "\n")
+    block = [f"# >>> {TOOLBOX_MARK}：{title}", *lines, f"# <<< {TOOLBOX_MARK}", ""]
+    end = _project_line_end(text)
+    text = text[:end] + "\n" + "\n".join(block) + text[end:]
+    cmake_path.write_text(text.replace("\n", newline), encoding="utf-8", errors="surrogateescape", newline="")
+
+
 __all__ = [
+    "discover_lib_dirs",
+    "find_project_board",
     "find_ses_main_project",
+    "template_needed_libs",
     "MIDDLEWARES",
     "Middleware",
     "NewProjectResult",

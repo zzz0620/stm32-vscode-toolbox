@@ -22,6 +22,8 @@ from core.vscode_workspace import (
     merge_vscode_tasks_file,
     openocd_program_cmd,
     ps_build_command,
+    ps_stale_build_guard,
+    ps_quote,
     resolve_layout,
     shell_task,
     to_posix,
@@ -302,6 +304,13 @@ def generate_vscode_tasks_and_launch(
     elf_rel = elf_rel_path or f"build/Debug/{project_name}.elf"
     preset = _select_build_preset(layout.project_dir)
     build_base = f"cmake --build --preset {preset}" if preset else "cmake --build build/Debug"
+    # 工程文件夹移动 / 改名后：删掉记着旧位置的构建目录，按 Preset 在新位置重新配置
+    bdir = Path(elf_rel.replace("\\", "/")).parent.as_posix() if "/" in elf_rel.replace("\\", "/") else "build/Debug"
+    pre = ps_stale_build_guard(bdir)
+    if preset:
+        cfg_preset = read_build_presets(layout.project_dir)[1].get(preset, preset)
+        pre += f"if (-not (Test-Path -LiteralPath {ps_quote(bdir + '/CMakeCache.txt')})) {{ cmake --preset {ps_quote(cfg_preset)}; if ($LASTEXITCODE -ne 0) {{ return }} }}; "
+    build_base = pre + build_base
 
     prefix = task_prefix.strip()
     if not prefix and layout.is_monorepo:

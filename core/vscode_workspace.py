@@ -278,21 +278,96 @@ def shell_task(
     return task
 
 
+# 编译输出里算作 error 的行：gcc / ld / collect2 / CMake / ninja / make（逐个匹配，命令里不出现 | 字符）
+_PS_ERR_PATTERNS = (
+    r": error[: ]",
+    r": fatal error:",
+    r"undefined reference to",
+    r"multiple definition of",
+    r"collect2(\.exe)?: error",
+    r"ld(\.exe)?: cannot find",
+    r"^CMake Error",
+    r"^ninja: error",
+    r"^make(\[\d+\])?: \*\*\*",
+)
+MAX_LISTED_ERRORS = 50
+
+
+def build_log_rel(elf_rel: str) -> str:
+    """完整编译日志的位置：放在输出目录（build/ 或 Output/）下，已被 .gitignore 忽略。"""
+    top = Path(elf_rel.replace("\\", "/")).parts[0] if elf_rel and not Path(elf_rel).is_absolute() else "build"
+    return f"{top}/last_build.log"
+
+
+def ps_stale_build_guard(build_dir_rel: str) -> str:
+    """工程文件夹被移动 / 改名后，构建目录里的 CMakeCache.txt 仍记着旧位置，CMake 会拒绝编译。
+
+    编译前比较 CMakeCache 的 CMAKE_HOME_DIRECTORY 与当前目录（任务 cwd 就是工程目录），不一致就删掉这个构建目录，
+    随后的「没有构建文件就先配置」会在新位置重新配置。只删构建产物，不动源码。
+    """
+    bd = ps_quote(build_dir_rel)
+    return (
+        f"$bc = Join-Path {bd} 'CMakeCache.txt'; "
+        "if (Test-Path -LiteralPath $bc) { "
+        "$m = Select-String -LiteralPath $bc -Pattern '^CMAKE_HOME_DIRECTORY:INTERNAL=(.*)$'; "
+        "if ($m) { $old = $m.Matches[0].Groups[1].Value; $cur = (Get-Location).Path; "
+        "if ($old.Replace('\\', '/').TrimEnd('/') -ne $cur.Replace('\\', '/').TrimEnd('/')) { "
+        "Write-Host ('[..] 工程文件夹已移动（原位置 ' + $old + '），在新位置重新配置 CMake') -ForegroundColor Yellow; "
+        f"Remove-Item -LiteralPath {bd} -Recurse -Force }} }} }}; "
+    )
+
+
 def ps_build_command(build_cmd: str, elf_rel: str, title: str, size_unit: str = "KB") -> str:
-    """生成「执行构建 → 成功输出单行绿色摘要 / 失败输出红色退出码」的 PowerShell 命令（不含管道符）。"""
+    """固定格式的编译输出（PowerShell 5.1 可用，命令里不含 | 与双引号，VS Code 原样传给 powershell -Command）：
+
+    - 成功：一行 ``[OK] <标题>：0 error，N warning，<固件> <大小>（<耗时> s）``；
+    - 失败：一行 ``[FAIL] <标题>：N error，N warning（退出码 X，<耗时> s）``，下面逐行列出去重后的 error
+      （原样的 gcc 格式，VS Code 问题面板仍能识别并跳转），超过 50 条时只列前 50 条；
+      没有识别到 error 行（例如工具没找到）时列出输出的最后 20 行；
+    - 完整输出写入 <输出目录>/last_build.log。
+    build_cmd 里需要提前结束时用 return（不要用 exit，否则摘要不会输出）。
+    """
     div = "1KB" if size_unit == "KB" else "1MB"
     digits = 1 if size_unit == "KB" else 2
     t = ps_quote(title)
     elf = ps_quote(elf_rel)
-    return (
-        f"{build_cmd}; "
-        f"if ($LASTEXITCODE -eq 0) {{ "
+    log = ps_quote(build_log_rel(elf_rel))
+    pats = "@(" + ",".join(ps_quote(x) for x in _PS_ERR_PATTERNS) + ")"
+    parts = [
+        "$t0 = Get-Date",
+        f"Write-Host ('[..] ' + {t} + ' 编译中...') -ForegroundColor Cyan",
+        "$global:LASTEXITCODE = -1",
+        f"$o = & {{ {build_cmd} }} 2>&1",
+        "$rc = $LASTEXITCODE",
+        "$lines = @(foreach ($x in @($o)) { if ($null -ne $x) { $x.ToString() } })",
+        f"$log = {log}",
+        "$null = New-Item -ItemType Directory -Force -Path (Split-Path -Parent $log)",
+        "[IO.File]::WriteAllLines((Join-Path (Get-Location) $log), [string[]]$lines)",
+        "$err = [Collections.Generic.List[string]]::new(); $seen = @{}; $wseen = @{}",
+        f"$pats = {pats}",
+        "for ($i = 0; $i -lt $lines.Count; $i++) { $l = $lines[$i]; $hit = $false; foreach ($p in $pats) { if ($l -match $p) { $hit = $true; break } }; "
+        "if ($hit) { if (-not $seen.ContainsKey($l)) { $seen[$l] = 1; $err.Add($l); "
+        # CMake Error 的说明在后面几行（缩进），一起列出
+        r"if ($l -match '^CMake Error') { for ($j = $i + 1; $j -lt $lines.Count -and $j -le $i + 6 -and $lines[$j] -match '^\s+\S'; $j++) { $err.Add($lines[$j]) } } } } "
+        "elseif ($l -match ': warning: ') { $wseen[$l] = 1 } }",
+        "$wn = $wseen.Count",
+        "$s = [math]::Round(((Get-Date) - $t0).TotalSeconds, 1)",
+        "if ($rc -eq 0) { "
         f"$f = Get-Item -LiteralPath {elf} -ErrorAction SilentlyContinue; "
-        f"if ($f) {{ Write-Host ('[OK] ' + {t} + ' - ' + $f.Name + ' ' + [math]::Round($f.Length/{div},{digits}) + ' {size_unit} - ' + $f.LastWriteTime) -ForegroundColor Green }} "
-        f"else {{ Write-Host ('[OK] ' + {t} + '（未找到 ' + {elf} + '）') -ForegroundColor Yellow }} "
-        f"}} else {{ "
-        f"Write-Host ('[FAIL] ' + {t} + '（退出码 ' + $LASTEXITCODE + '）') -ForegroundColor Red; exit $LASTEXITCODE }}"
-    )
+        f"if ($f) {{ $sz = '，' + $f.Name + ' ' + [math]::Round($f.Length/{div},{digits}) + ' {size_unit}' }} else {{ $sz = '，未找到 ' + {elf} }}; "
+        f"Write-Host ('[OK] ' + {t} + '：0 error，' + $wn + ' warning' + $sz + '（' + $s + ' s）') -ForegroundColor Green "
+        "} else { "
+        "if ($err.Count -gt 0) { "
+        f"Write-Host ('[FAIL] ' + {t} + '：' + $seen.Count + ' error，' + $wn + ' warning（退出码 ' + $rc + '，' + $s + ' s）') -ForegroundColor Red; "
+        f"$n = [math]::Min($err.Count, {MAX_LISTED_ERRORS}); for ($i = 0; $i -lt $n; $i++) {{ Write-Host $err[$i] -ForegroundColor Red }}; "
+        f"if ($err.Count -gt $n) {{ Write-Host ('... 另有 ' + ($err.Count - $n) + ' 行，见 ' + $log) -ForegroundColor Red }} "
+        "} else { "
+        f"Write-Host ('[FAIL] ' + {t} + '（退出码 ' + $rc + '，' + $s + ' s）：没有识别到 error 行，以下是输出的最后 20 行') -ForegroundColor Red; "
+        "$k = [math]::Max(0, $lines.Count - 20); for ($i = $k; $i -lt $lines.Count; $i++) { Write-Host $lines[$i] } "
+        "}; "
+        "Write-Host ('完整输出：' + $log) -ForegroundColor DarkGray; exit $rc }",
+    ]
+    return "; ".join(parts)
 
 
 def openocd_program_cmd(firmware: str, address: str = "") -> str:
