@@ -94,6 +94,48 @@ QLabel#HintBlue { color: #0969DA; }
 QLabel#HintWarn { color: #9A6700; }
 """
 
+# 单选 / 复选框的选中标记：windows11 风格在应用了全局样式表后不画单选圆点（选中和没选中看起来一样），
+# 这里用 ::indicator 自己画。图标是运行时写出的小 SVG，打包 exe 不需要额外资源文件。
+_INDICATOR_SVGS = {
+    "radio_on": '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><circle cx="8" cy="8" r="7" fill="#FFFFFF" stroke="#0969DA" stroke-width="1.5"/><circle cx="8" cy="8" r="3.8" fill="#0969DA"/></svg>',
+    "radio_off": '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><circle cx="8" cy="8" r="7" fill="#FFFFFF" stroke="#8C959F" stroke-width="1.2"/></svg>',
+    "radio_off_dis": '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><circle cx="8" cy="8" r="7" fill="#F6F8FA" stroke="#D0D7DE" stroke-width="1.2"/></svg>',
+    "radio_on_dis": '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><circle cx="8" cy="8" r="7" fill="#F6F8FA" stroke="#AFB8C1" stroke-width="1.2"/><circle cx="8" cy="8" r="3.8" fill="#AFB8C1"/></svg>',
+    "check_on": '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect x="0.75" y="0.75" width="14.5" height="14.5" rx="3" fill="#0969DA" stroke="#0969DA" stroke-width="1.5"/><path d="M4 8.2l2.6 2.6L12 5.4" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+    "check_off": '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect x="0.75" y="0.75" width="14.5" height="14.5" rx="3" fill="#FFFFFF" stroke="#8C959F" stroke-width="1.2"/></svg>',
+    "check_off_dis": '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect x="0.75" y="0.75" width="14.5" height="14.5" rx="3" fill="#F6F8FA" stroke="#D0D7DE" stroke-width="1.2"/></svg>',
+    "check_on_dis": '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect x="0.75" y="0.75" width="14.5" height="14.5" rx="3" fill="#AFB8C1" stroke="#AFB8C1" stroke-width="1.5"/><path d="M4 8.2l2.6 2.6L12 5.4" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+}
+
+
+def indicator_stylesheet() -> str:
+    """生成单选 / 复选框标记的样式（SVG 写到程序数据目录）；写不了文件时返回空串，退回系统默认样式。"""
+    from core.paths import app_home
+
+    d = app_home() / "ui_icons"
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        for name, svg in _INDICATOR_SVGS.items():
+            f = d / f"{name}.svg"
+            if not f.is_file() or f.read_text(encoding="utf-8") != svg:
+                f.write_text(svg, encoding="utf-8")
+    except OSError:
+        return ""
+    u = lambda n: (d / f"{n}.svg").as_posix()  # noqa: E731
+    return f"""
+QRadioButton, QCheckBox {{ spacing: 6px; }}
+QRadioButton::indicator, QCheckBox::indicator {{ width: 16px; height: 16px; }}
+QRadioButton::indicator:unchecked {{ image: url({u("radio_off")}); }}
+QRadioButton::indicator:checked {{ image: url({u("radio_on")}); }}
+QRadioButton::indicator:unchecked:disabled {{ image: url({u("radio_off_dis")}); }}
+QRadioButton::indicator:checked:disabled {{ image: url({u("radio_on_dis")}); }}
+QCheckBox::indicator:unchecked {{ image: url({u("check_off")}); }}
+QCheckBox::indicator:checked {{ image: url({u("check_on")}); }}
+QCheckBox::indicator:unchecked:disabled {{ image: url({u("check_off_dis")}); }}
+QCheckBox::indicator:checked:disabled {{ image: url({u("check_on_dis")}); }}
+"""
+
+
 MONO_STYLE = "font-family: 'Consolas', 'Cascadia Mono', monospace; font-size: 8.5pt; background-color: #FAFBFD;"
 
 STATUS_COLORS = {

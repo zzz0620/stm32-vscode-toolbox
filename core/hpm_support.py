@@ -24,6 +24,7 @@ from core.hpm_board import (
 from core.jsonc import write_json_atomic
 from core.keybind import compound_flash_task
 from core.paths import hpm_sdk_search_roots, segger_search_roots
+from core.proc import run_process
 from core.vscode_workspace import (
     CLANGD_BASE_ARGS,
     RISCV_GCC_ONLY_FLAGS,
@@ -517,6 +518,8 @@ def generate_hpm_vscode_project_config(
         "clangd": str(clangd_path),
         "tasks": str(tasks_path),
         "launch": str(launch_path),
+        "configure_cmd": configure_cmd,
+        "build_dir": str(layout.project_dir / build_dir_rel),
         "board": board_name,
         "build_type": build_type,
     }
@@ -730,6 +733,21 @@ def parse_emproject(
         openocd_cmdline=openocd_cmd,
         unresolved_entries=unresolved,
     )
+
+
+def configure_for_clangd(project_dir: Path | str, files: dict, cancel=None, timeout: float = 300) -> str:
+    """新工程生成后立即执行一次 CMake 配置，产出 build/compile_commands.json：
+    VS Code 打开时 clangd 就能找到头文件和宏，不会满屏波浪线（不用先编译一次）。返回说明；失败不抛异常。"""
+    cmd = files.get("configure_cmd") or ""
+    if not cmd:
+        return ""
+    proj = Path(project_dir)
+    r = run_process(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd], timeout=timeout, cancel=cancel, cwd=str(proj))
+    cc = Path(files.get("build_dir") or proj / "build") / "compile_commands.json"
+    if r.returncode == 0 and cc.is_file():
+        return "已执行 CMake 配置并生成 compile_commands.json，VS Code 打开后代码提示 / 跳转直接可用"
+    tail = "\n".join((r.stdout + "\n" + r.stderr).strip().splitlines()[-6:])
+    return f"[注意] CMake 配置没有成功（退出码 {r.returncode}），VS Code 打开后可能有波浪线，按一次编译（F7）后消失：\n{tail}"
 
 
 def generate_ses_clangd_and_compile_commands(

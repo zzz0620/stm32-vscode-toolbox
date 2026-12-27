@@ -30,7 +30,7 @@ from core import __version__
 from core.backup import BackupManager
 from core.paths import backups_dir
 from ui.app_state import AppState
-from ui.common import APP_STYLESHEET, AppContext
+from ui.common import APP_STYLESHEET, AppContext, indicator_stylesheet
 from ui.pages.backup_page import BackupPage
 from ui.pages.downloader_page import DownloaderPage
 from ui.pages.env_page import EnvPage
@@ -61,7 +61,7 @@ class MainWindow(QMainWindow):
         self.ctx = AppContext(self.state, self.runner, self.backup_mgr, self.append_log, self.app_dir)
 
         self._build_ui()
-        self.setStyleSheet(APP_STYLESHEET)
+        self.setStyleSheet(APP_STYLESHEET + indicator_stylesheet())
         self._fit_to_screen()
         self.runner.log.connect(self.append_log)
         self.runner.busy_changed.connect(self._on_busy_changed)

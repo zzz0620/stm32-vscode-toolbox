@@ -68,6 +68,7 @@ from core.hpm_support import (
     _str_list,
     detect_hpm_sdks,
     detect_ses_installations,
+    configure_for_clangd,
     generate_hpm_vscode_project_config,
     generate_ses_clangd_and_compile_commands,
     generate_ses_vscode_tasks_and_launch,
@@ -1355,6 +1356,11 @@ class HpmTab(BasePage):
             files = generate_hpm_vscode_project_config(
                 res.project_dir, sdk, res.board, probe, portable_mode=portable, backup_mgr=mgr, build_type=bt, secondary_core_dir=res.secondary_core_dir
             )
+            c.check_cancel()
+            c.log("正在执行 CMake 配置（生成 compile_commands.json，VS Code 打开后代码提示直接可用）...")
+            note = configure_for_clangd(res.project_dir, files, cancel=c.cancel)
+            if note:
+                res.notes.append(note)
             return res, files
 
         def _done(payload) -> None:
