@@ -505,7 +505,7 @@ def locate_cmsis_dsp(packs_dirs: list[str], project_dir: Path) -> tuple[Path, Pa
             if cand is not None and (cand / "CMSIS" / "Core" / "Include").is_dir():
                 core_inc = cand / "CMSIS" / "Core" / "Include"
     if dsp_root is None:
-        raise FileNotFoundError("未在本机 Arm Packs 中找到 ARM/CMSIS-DSP 源码；请先在第 3 页下载 ARM.CMSIS-DSP Pack。")
+        raise FileNotFoundError("未在本机 Arm Packs 中找到 ARM/CMSIS-DSP 源码；请先在「工具链与离线包」页下载 ARM.CMSIS-DSP Pack。")
     if core_inc is None:
         for cand in (project_dir / "Drivers" / "CMSIS" / "Include", project_dir / "Drivers" / "CMSIS" / "Core" / "Include"):
             if cand.is_dir():

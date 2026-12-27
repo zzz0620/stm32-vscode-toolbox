@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core.hpm_pintable import GROUP_TITLES, PinIssue, PinTable, check_selection, selection_differs, split_signal
+from core.hpm.pintable import GROUP_TITLES, PinIssue, PinTable, check_selection, selection_differs, split_signal
 
 UNUSED = "（不使用）"
 # 默认显示的信号；其余信号勾选「显示全部信号」后出现

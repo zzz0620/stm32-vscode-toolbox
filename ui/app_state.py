@@ -10,7 +10,7 @@ from PySide6.QtCore import QObject, Signal
 
 from core.env_scanner import EnvironmentReport, HandshakeResult, KeilInstallation, VSCodePaths, detect_vscode
 from core.extensions import ExtensionItem
-from core.hpm_support import HpmSdkInstallation
+from core.hpm.sdk import HpmSdkInstallation
 from core.paths import default_tools_root
 
 
@@ -41,6 +41,7 @@ class AppState(QObject):
     paths_changed = Signal()
     download_settings_changed = Signal()
     hpm_sdks_changed = Signal()
+    hpm_sdk_selected = Signal()  # 先楫页面顶部的 sdk_env 选择变了（所有 HPM 子页跟着刷新板卡等）
     keil_changed = Signal()
     probe_detected = Signal(str)  # "cmsis-dap" | "stlink"
     svd_downloaded = Signal(str)
@@ -113,6 +114,10 @@ class AppState(QObject):
         sdk = self.current_hpm_sdk()
         if sdk:
             self.fill_paths_if_empty(riscv_gdb=sdk.gdb_exe)
+
+    def select_hpm_sdk(self, sdk: Optional[HpmSdkInstallation]) -> None:
+        self.selected_hpm_sdk = sdk
+        self.hpm_sdk_selected.emit()
 
     def set_keil_installations(self, items: list[KeilInstallation]) -> None:
         self.keil_installations = list(items)

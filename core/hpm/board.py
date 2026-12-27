@@ -18,6 +18,8 @@ from typing import Iterable, Optional
 
 import yaml
 
+from core.hpm.common import SKIP_DIRS, copy_ignore
+
 # cmd_params.yaml 缺失时的兜底（取自 hpm_sdk 1.13.0 自带的 cmd_params.yaml）
 _FALLBACK_BUILD_TYPES: dict[str, dict] = {
     "ram": {},
@@ -44,7 +46,6 @@ BUILD_TYPE_DESC = {
     "flash_xip_hybrid": "Hybrid XPI",
 }
 
-_SKIP_COPY_DIRS = {"build", ".git", ".vscode", "__pycache__"}
 
 
 # ----------------------------------------------------------------------
@@ -74,7 +75,7 @@ class HpmBoard:
         return f"boards/{self.name}.cfg"
 
 
-def _load_yaml(path: Path) -> dict:
+def load_yaml(path: Path) -> dict:
     try:
         with open(path, "r", encoding="utf-8", errors="ignore") as f:
             data = yaml.safe_load(f)
@@ -83,7 +84,7 @@ def _load_yaml(path: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def _str_list(v) -> list[str]:
+def str_list(v) -> list[str]:
     if isinstance(v, list):
         return [str(x).strip() for x in v if str(x).strip()]
     return []
@@ -91,7 +92,7 @@ def _str_list(v) -> list[str]:
 
 def parse_board_yaml(yaml_path: Path | str, custom: bool = False) -> Optional[HpmBoard]:
     p = Path(yaml_path)
-    info = _load_yaml(p).get("board")
+    info = load_yaml(p).get("board")
     if not isinstance(info, dict):
         return None
     ram = info.get("on-board-ram")
@@ -104,13 +105,13 @@ def parse_board_yaml(yaml_path: Path | str, custom: bool = False) -> Optional[Hp
         openocd_soc=str(info.get("openocd-soc", "") or "").strip(),
         openocd_probe=str(info.get("openocd-probe", "") or "").strip(),
         on_board_ram=ram_type,
-        features=_str_list(info.get("feature")),
-        excluded_samples=[s.replace("\\", "/").strip("/") for s in _str_list(info.get("excluded_samples"))],
+        features=str_list(info.get("feature")),
+        excluded_samples=[s.replace("\\", "/").strip("/") for s in str_list(info.get("excluded_samples"))],
         custom=custom,
     )
 
 
-def _board_in_dir(d: Path, custom: bool) -> Optional[HpmBoard]:
+def board_in_dir(d: Path, custom: bool) -> Optional[HpmBoard]:
     y = d / f"{d.name}.yaml"
     if y.is_file() and (d / "CMakeLists.txt").is_file():
         return parse_board_yaml(y, custom=custom)
@@ -124,7 +125,7 @@ def list_hpm_boards(sdk_base: Path | str, user_board_dirs: Iterable[Path | str] 
     if root.is_dir():
         for d in sorted(root.iterdir()):
             if d.is_dir():
-                b = _board_in_dir(d, custom=False)
+                b = board_in_dir(d, custom=False)
                 if b:
                     boards.append(b)
     seen = {b.name for b in boards}
@@ -132,8 +133,8 @@ def list_hpm_boards(sdk_base: Path | str, user_board_dirs: Iterable[Path | str] 
         ud = Path(ud)
         if not ud.is_dir():
             continue
-        found = _board_in_dir(ud, custom=True)
-        cands = [found] if found else [_board_in_dir(c, custom=True) for c in sorted(ud.iterdir()) if c.is_dir()]
+        found = board_in_dir(ud, custom=True)
+        cands = [found] if found else [board_in_dir(c, custom=True) for c in sorted(ud.iterdir()) if c.is_dir()]
         for b in cands:
             if b and b.name not in seen:
                 boards.append(b)
@@ -230,14 +231,14 @@ class BuildTypeRules:
 
 
 def load_build_type_rules(sdk_env_root: Path | str) -> BuildTypeRules:
-    data = _load_yaml(Path(sdk_env_root) / "cmd_params.yaml")
+    data = load_yaml(Path(sdk_env_root) / "cmd_params.yaml")
     raw = data.get("hpm-build-type")
     types: dict[str, dict] = {}
     if isinstance(raw, dict):
         for k, v in raw.items():
             types[str(k)] = v if isinstance(v, dict) else {}
     dft = data.get("default-type")
-    defaults = {str(k): _str_list(v) for k, v in dft.items()} if isinstance(dft, dict) else {}
+    defaults = {str(k): str_list(v) for k, v in dft.items()} if isinstance(dft, dict) else {}
     return BuildTypeRules(types or dict(_FALLBACK_BUILD_TYPES), defaults or dict(_FALLBACK_DEFAULT_TYPES))
 
 
@@ -273,12 +274,12 @@ def available_build_types(
     for bt, req in rules.types.items():
         if bt == "sec_core_img" and not include_sec_core:
             continue
-        need_ram = _str_list(req.get("on-board-ram"))
+        need_ram = str_list(req.get("on-board-ram"))
         if need_ram and board.on_board_ram not in need_ram:
             continue
         if need_ram and board.custom and not _board_inits_ext_ram(board):
             continue  # 板卡 board.c 没有实现 _init_ext_ram（启动代码要调用它），选了会链接失败
-        need_feat = _str_list(req.get("feature"))
+        need_feat = str_list(req.get("feature"))
         if need_feat and not all(f in feats for f in need_feat):
             continue
         if f"{bt}_debug" in excluded:
@@ -338,24 +339,24 @@ def list_hpm_samples(sdk_base: Path | str, board: Optional[HpmBoard] = None, sho
     secondary: set[str] = set()
     found: list[HpmSample] = []
     for d, subs, files in os.walk(root):
-        subs[:] = sorted(s for s in subs if s not in _SKIP_COPY_DIRS)
+        subs[:] = sorted(s for s in subs if s not in SKIP_DIRS)
         if "CMakeLists.txt" not in files or not _is_hpm_app(Path(d) / "CMakeLists.txt"):
             continue
         sd = Path(d)
         rel = sd.relative_to(base).as_posix()
-        app = _load_yaml(sd / "app.yaml") if (sd / "app.yaml").is_file() else {}
+        app = load_yaml(sd / "app.yaml") if (sd / "app.yaml").is_file() else {}
         linked = app.get("linked_project")
         linked_path = str(linked.get("project_path", "")) if isinstance(linked, dict) else ""
         if linked_path:
             secondary.add((sd / linked_path).resolve().as_posix())
-        s = HpmSample(rel=rel, sample_dir=str(sd), excluded_targets=_str_list(app.get("excluded_targets")), linked_project=linked_path)
+        s = HpmSample(rel=rel, sample_dir=str(sd), excluded_targets=str_list(app.get("excluded_targets")), linked_project=linked_path)
         if board:
             if rel in board.excluded_samples:
                 s.supported, s.reason = False, "该板卡 yaml 中列为 excluded_samples"
-            elif board.name.lower() in {x.lower() for x in _str_list(app.get("excluded_boards"))}:
+            elif board.name.lower() in {x.lower() for x in str_list(app.get("excluded_boards"))}:
                 s.supported, s.reason = False, "例程 app.yaml 排除了该板卡"
             else:
-                missing = [dep for dep in _str_list(app.get("dependency")) if not _dep_satisfied(dep, board_feats, ips, ip_feats)]
+                missing = [dep for dep in str_list(app.get("dependency")) if not _dep_satisfied(dep, board_feats, ips, ip_feats)]
                 if missing:
                     s.supported, s.reason = False, "缺少：" + ", ".join(missing)
         found.append(s)
@@ -395,7 +396,7 @@ def sample_copy_plan(sample_dir: Path | str, samples_root: Path | str) -> tuple[
     sd = Path(sample_dir).resolve()
     sr = Path(samples_root).resolve()
     needed = [sd]
-    app = _load_yaml(sd / "app.yaml") if (sd / "app.yaml").is_file() else {}
+    app = load_yaml(sd / "app.yaml") if (sd / "app.yaml").is_file() else {}
     linked = app.get("linked_project")
     projects = [sd]
     if isinstance(linked, dict) and linked.get("project_path"):
@@ -487,7 +488,7 @@ def create_hpm_project(
             samples_root = Path(sdk_base) / "samples"
             src_root, dirs = sample_copy_plan(sample.sample_dir, samples_root)
             for d in dirs:
-                shutil.copytree(d, tmp / d.relative_to(src_root), ignore=shutil.ignore_patterns(*_SKIP_COPY_DIRS), dirs_exist_ok=True)
+                shutil.copytree(d, tmp / d.relative_to(src_root), ignore=copy_ignore(), dirs_exist_ok=True)
             project_rel = Path(sample.sample_dir).resolve().relative_to(src_root)
         if dest.exists():
             dest.rmdir()

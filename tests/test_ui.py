@@ -94,10 +94,10 @@ class TestMainWindowSmoke(unittest.TestCase):
             self.assertLessEqual(w.minimumSize().width(), 800)
             log = w.log_view.toPlainText()
             self.assertNotIn("[ERROR]", log)
-            # 共享状态：第 4 页路径修改会同步给其它页面
+            # 共享状态：「VS Code 设置」页的路径修改会同步给其它页面
             w.state.update_paths(openocd=r"X:\openocd\bin\openocd.exe")
             _APP.processEvents()
-            self.assertEqual(w.page_env.ed_ocd.text(), r"X:\openocd\bin\openocd.exe")
+            self.assertEqual(w.page_debug.flash.ed_ocd.text(), r"X:\openocd\bin\openocd.exe")
             self.assertEqual(w.page_cfg.path_edits["openocd"].text(), r"X:\openocd\bin\openocd.exe")
             w.close()
             _wait(w.runner)

@@ -20,22 +20,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Optional
 
-from core.proc import run_process
+from core.hpm.common import RTOS_HEADERS, copy_ignore, git, git_available, is_sdk_header
+from core.hpm.ses import find_ses_main_project, parse_emproject
 
 TEAM_LIB_NAMES = ("robofusionlib", "rm_referee_system", "rm_remote_control_system")
-_SKIP = {"build", "Output", ".cache", "__pycache__", ".vscode"}
-
-
-def _git(args: list[str], cwd: Path, timeout: float = 60) -> tuple[int, str]:
-    r = run_process(["git", *args], timeout=timeout, cwd=str(cwd))
-    return r.returncode, (r.stdout or "").strip() or (r.stderr or "").strip()
-
-
-def git_available() -> bool:
-    try:
-        return run_process(["git", "--version"], timeout=10).returncode == 0
-    except Exception:  # noqa: BLE001
-        return False
 
 
 @dataclass
@@ -94,16 +82,16 @@ def inspect_lib(lib_dir: Path | str) -> LibSource:
     src.gitdir = _resolve_gitdir(d)
     if src.gitdir is None:
         return src
-    rc, out = _git(["rev-parse", "HEAD"], d)
+    rc, out = git(["rev-parse", "HEAD"], d)
     src.commit = out if rc == 0 and re.fullmatch(r"[0-9a-f]{40}", out) else ""
-    rc, out = _git(["remote", "get-url", "origin"], d)
+    rc, out = git(["remote", "get-url", "origin"], d)
     src.url = out if rc == 0 else meta.get("url", "")
     if not src.url:
         src.url = meta.get("url", "")
     if not src.branch:  # .gitmodules 没登记分支：记下当前所在分支，git submodule update --remote 才会拉对分支
-        rc, out = _git(["symbolic-ref", "-q", "--short", "HEAD"], d)
+        rc, out = git(["symbolic-ref", "-q", "--short", "HEAD"], d)
         src.branch = out if rc == 0 and out and " " not in out else ""
-    rc, out = _git(["status", "--porcelain"], d)
+    rc, out = git(["status", "--porcelain"], d)
     src.dirty = [ln.strip() for ln in out.splitlines() if ln.strip()] if rc == 0 else []
     return src
 
@@ -132,10 +120,7 @@ def find_team_libs(search_dirs: Iterable[Path | str], names: Iterable[str] = TEA
 
 # ----------------------------------------------------------------------
 def _copy_worktree(src: Path, dst: Path) -> None:
-    def ignore(_d: str, names: list[str]) -> set[str]:
-        return {n for n in names if n in _SKIP or n == ".git"}
-
-    shutil.copytree(src, dst, ignore=ignore, dirs_exist_ok=True)
+    shutil.copytree(src, dst, ignore=copy_ignore(), dirs_exist_ok=True)
 
 
 def _write_gitmodules(repo: Path, entries: list[tuple[str, str, str]]) -> None:
@@ -144,10 +129,10 @@ def _write_gitmodules(repo: Path, entries: list[tuple[str, str, str]]) -> None:
     for path, url, branch in entries:
         if path in have:
             continue
-        _git(["config", "-f", ".gitmodules", f"submodule.{path}.path", path], repo)
-        _git(["config", "-f", ".gitmodules", f"submodule.{path}.url", url], repo)
+        git(["config", "-f", ".gitmodules", f"submodule.{path}.path", path], repo)
+        git(["config", "-f", ".gitmodules", f"submodule.{path}.url", url], repo)
         if branch:
-            _git(["config", "-f", ".gitmodules", f"submodule.{path}.branch", branch], repo)
+            git(["config", "-f", ".gitmodules", f"submodule.{path}.branch", branch], repo)
 
 
 def add_team_libs(repo: Path | str, libs: dict[str, LibSource], rel_parent: str = "") -> list[str]:
@@ -158,7 +143,7 @@ def add_team_libs(repo: Path | str, libs: dict[str, LibSource], rel_parent: str 
         return notes
     use_git = git_available() and any(s.is_git for s in libs.values())
     if use_git and not (repo / ".git").exists():
-        rc, out = _git(["init", "-q"], repo)
+        rc, out = git(["init", "-q"], repo)
         if rc != 0:
             notes.append(f"[注意] git init 失败（{out}），战队库按普通文件夹复制")
             use_git = False
@@ -191,19 +176,19 @@ def add_team_libs(repo: Path | str, libs: dict[str, LibSource], rel_parent: str 
         depth = len(Path(sub_path).parts)
         (dst / ".git").write_text(f"gitdir: {'../' * depth}.git/modules/{sub_path}\n", encoding="utf-8", newline="\n")
         entries.append((sub_path, s.url, s.branch))
-        rc, out = _git(["update-index", "--add", "--cacheinfo", f"160000,{s.commit},{sub_path}"], repo)
+        rc, out = git(["update-index", "--add", "--cacheinfo", f"160000,{s.commit},{sub_path}"], repo)
         if rc != 0:
             notes.append(f"[注意] {sub_path} 登记子模块失败（{out}）")
             continue
-        _git(["config", "-f", ".git/config", f"submodule.{sub_path}.url", s.url], repo)
-        _git(["config", "-f", ".git/config", f"submodule.{sub_path}.active", "true"], repo)
+        git(["config", "-f", ".git/config", f"submodule.{sub_path}.url", s.url], repo)
+        git(["config", "-f", ".git/config", f"submodule.{sub_path}.active", "true"], repo)
         msg = f"已带入战队库 {sub_path}（git 子模块，{s.url}，commit {s.commit[:7]}" + (f"，分支 {s.branch}" if s.branch else "") + "）"
         if s.dirty:
             msg += f"；原仓库里有 {len(s.dirty)} 处未提交的修改，已原样带过来：{', '.join(s.dirty[:4])}"
         notes.append(msg)
     if entries:
         _write_gitmodules(repo, entries)
-        _git(["add", ".gitmodules"], repo)
+        git(["add", ".gitmodules"], repo)
         notes.append("以后更新战队库：在工程根目录运行 git submodule update --remote（拉取 .gitmodules 里登记分支的最新版本）")
     return notes
 
@@ -215,8 +200,6 @@ _INC_RE = re.compile(r'^\s*#\s*include\s+"([^"]+)"', re.M)
 _CMAKE_CALL_RE = re.compile(r"^\s*(sdk_app_src|sdk_src|sdk_inc|sdk_app_inc)\s*\(([^)]*)\)", re.M | re.I)
 # 只在 STM32（RM C 板）分支里出现的头文件，HPM 下不会被包含
 _FOREIGN_HEADERS = {"main.h", "cmsis_os.h", "cmsis_os2.h"}
-_RTOS_HEADERS = {"freertos.h", "task.h", "queue.h", "semphr.h", "timers.h", "event_groups.h"}
-_SDK_PREFIXES = ("hpm_", "board", "pinmux", "std", "math", "string", "assert", "riscv_", "usb", "usbd_", "ff", "lwip")
 CONFIG_DIR = "team_config"
 
 
@@ -248,14 +231,10 @@ class TeamLibPlan:
 
 def _ref_build_lists(ref: Path) -> tuple[Path, list[Path], list[Path], list[Path]]:
     """(工程目录, 源文件, 头文件目录, 工程里 SDK 的头文件目录)；ref 可以是工程目录或仓库根目录。"""
-    from core.hpm_project import find_ses_main_project
-
     cands = [ref] + ([d for d in sorted(ref.iterdir()) if d.is_dir() and not d.name.startswith(".")] if ref.is_dir() else [])
     for d in cands:
         emp = find_ses_main_project(d)
         if emp is not None:
-            from core.hpm_support import parse_emproject
-
             info = parse_emproject(emp, config_name="Debug")
             sdk_support = next((c for c in emp.parent.iterdir() if c.is_dir() and c.name.lower() == "sdk_support"), None)
             incs = [Path(i) for i in info.include_dirs if Path(i).is_dir()]
@@ -296,6 +275,54 @@ def _lib_of(p: Path, base: Path) -> Optional[tuple[str, str]]:
     return rel.parts[0], "/".join(rel.parts[1:])
 
 
+def discover_lib_dirs(template_dir: Path | str, tops: Iterable[str], max_dirs: int = 800) -> list[Path]:
+    """在模板仓库附近（同级仓库及其子目录）找包含这些战队库的仓库，用来补齐没拉取的子模块。"""
+    tops = [x for x in tops if x]
+    if not tops:
+        return []
+    t = Path(template_dir).resolve()
+    repo = t.parent
+    roots = [repo.parent, repo.parent.parent]
+    seen: set[Path] = {repo}
+    out: list[Path] = []
+    scanned = 0
+
+    def has_lib(d: Path) -> bool:
+        for top in tops:
+            lib = d / top
+            try:
+                if lib.is_dir() and any(lib.iterdir()):
+                    return True
+            except OSError:
+                continue
+        return False
+
+    for root in roots:
+        try:
+            level1 = [c for c in sorted(root.iterdir()) if c.is_dir() and not c.name.startswith(".")]
+        except OSError:
+            continue
+        for c in level1:
+            try:
+                subs = [g for g in sorted(c.iterdir()) if g.is_dir() and not g.name.startswith(".")]
+            except OSError:
+                subs = []
+            for d in (c, *subs):
+                scanned += 1
+                if scanned > max_dirs:
+                    return out
+                rd = d.resolve()
+                if rd in seen:
+                    continue
+                seen.add(rd)
+                try:
+                    if has_lib(d):
+                        out.append(d)
+                except OSError:
+                    continue
+    return out
+
+
 def plan_team_libs(ref_project: Path | str, extra_search: Iterable[Path | str] = ()) -> TeamLibPlan:
     """分析参考工程实际编译的战队库文件、头文件目录与库依赖的配置头文件。"""
     ref = Path(ref_project).resolve()
@@ -329,8 +356,6 @@ def plan_team_libs(ref_project: Path | str, extra_search: Iterable[Path | str] =
     libs = find_team_libs(search, names)
     missing = [n for n in names if n not in libs]
     if missing:
-        from core.hpm_project import discover_lib_dirs
-
         libs.update(find_team_libs(discover_lib_dirs(proj, missing), missing))
         missing = [n for n in names if n not in libs]
     if missing:
@@ -376,10 +401,10 @@ def plan_team_libs(ref_project: Path | str, extra_search: Iterable[Path | str] =
             if hit is not None:
                 queue.append(hit)
                 continue
-            if low in _RTOS_HEADERS:
+            if low in RTOS_HEADERS:
                 plan.needs_freertos = True
                 continue
-            if low in _FOREIGN_HEADERS or low in sdk_names or low.startswith(_SDK_PREFIXES):
+            if low in _FOREIGN_HEADERS or low in sdk_names or is_sdk_header(low):
                 continue
             own = find_in(own_inc_dirs, inc)
             if own is not None:

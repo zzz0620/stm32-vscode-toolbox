@@ -142,7 +142,7 @@ def resolve_binutils_for_elf(
         if found:
             sz = shutil.which("riscv32-unknown-elf-size") or ""
             return found, sz, info.arch
-        raise FileNotFoundError("这是 RISC-V ELF，但未找到 riscv32-unknown-elf-nm：请先在 HPM 子页选择 sdk_env。")
+        raise FileNotFoundError("这是 RISC-V ELF，但未找到 riscv32-unknown-elf-nm：请先在「先楫 HPM 工程」页选择 sdk_env。")
     if info.machine == EM_ARM:
         for d in arm_bin_dirs:
             if not d:
@@ -154,7 +154,7 @@ def resolve_binutils_for_elf(
         found = shutil.which("arm-none-eabi-nm")
         if found:
             return found, shutil.which("arm-none-eabi-size") or "", info.arch
-        raise FileNotFoundError("这是 ARM ELF，但未找到 arm-none-eabi-nm：请在第 4 页填写 arm-none-eabi bin 目录。")
+        raise FileNotFoundError("这是 ARM ELF，但未找到 arm-none-eabi-nm：请在「VS Code 设置」页填写 arm-none-eabi bin 目录。")
     raise ValueError(f"不支持的 ELF 架构：{info.arch}")
 
 

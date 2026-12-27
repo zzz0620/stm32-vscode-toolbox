@@ -1,4 +1,4 @@
-"""第 1 页：环境与硬件体检。"""
+"""导航页「环境体检」：工具链与 PATH 冲突、USB 下载器与串口、新人验收单（只读）。"""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QApplication,
-    QComboBox,
     QDialog,
     QFileDialog,
     QFormLayout,
@@ -30,10 +29,9 @@ from core.env_scanner import (
     compute_readiness_summary,
     generate_newcomer_acceptance_report,
     scan_environment,
-    test_openocd_handshake,
 )
 from core.downloader import USER_PATH_SAFE_LIMIT
-from ui.common import AppContext, BasePage, MONO_STYLE, button_row, group, make_table, set_status_item, title_label, wrap_scroll
+from ui.common import AppContext, BasePage, MONO_STYLE, group, hint_label, make_table, set_status_item, title_label, wrap_scroll
 
 
 class EnvPage(BasePage):
@@ -109,53 +107,10 @@ class EnvPage(BasePage):
         hl.addWidget(self.tbl_hw)
         layout.addWidget(hw_box)
 
-        ocd_box = group("一键 OpenOCD 硬件握手测试（只读连接，不擦写 Flash）")
-        of = QFormLayout(ocd_box)
-        self.ed_ocd = QLineEdit()
-        self.ed_ocd.setPlaceholderText("默认使用第 4 页的 cortex-debug.openocdPath，也可在此单独填写")
-        self.cb_iface = QComboBox()
-        self.cb_iface.setEditable(True)
-        self.cb_iface.addItems(["interface/cmsis-dap.cfg", "interface/stlink.cfg", "interface/jlink.cfg"])
-        self.cb_target = QComboBox()
-        self.cb_target.setEditable(True)
-        self.cb_target.addItems(
-            [
-                "target/stm32h7x.cfg",
-                "target/stm32f4x.cfg",
-                "target/stm32f1x.cfg",
-                "target/stm32g4x.cfg",
-                "target/stm32l4x.cfg",
-                "target/stm32f7x.cfg",
-                "target/stm32g0x.cfg",
-                "target/stm32u5x.cfg",
-            ]
-        )
-        self.btn_handshake = QPushButton("执行硬件握手测试")
-        self.btn_handshake.setObjectName("PrimaryBtn")
-        self.btn_handshake.clicked.connect(self._run_handshake)
-        self.lbl_handshake = QLabel("尚未测试")
-        self.lbl_handshake.setWordWrap(True)
-        of.addRow("OpenOCD：", self.ed_ocd)
-        of.addRow("下载器：", self.cb_iface)
-        of.addRow("目标芯片：", self.cb_target)
-        of.addRow("", button_row(self.btn_handshake))
-        of.addRow("诊断结果：", self.lbl_handshake)
-        layout.addWidget(ocd_box)
+        layout.addWidget(hint_label("OpenOCD 连接测试（只读，不擦写 Flash）在「烧录与调试」页。"))
         layout.addStretch()
 
-        self.state.paths_changed.connect(self._sync_ocd_from_state)
-        self.state.probe_detected.connect(self._on_probe_detected)
-
     # ------------------------------------------------------------------
-    def _sync_ocd_from_state(self) -> None:
-        if not self.ed_ocd.text().strip() and self.state.paths.openocd:
-            self.ed_ocd.setText(self.state.paths.openocd)
-
-    def _on_probe_detected(self, probe: str) -> None:
-        idx = self.cb_iface.findText("interface/stlink.cfg" if probe == "stlink" else "interface/cmsis-dap.cfg")
-        if idx >= 0:
-            self.cb_iface.setCurrentIndex(idx)
-
     def run_env_scan(self) -> None:
         def _done(report: EnvironmentReport) -> None:
             self.state.set_env_report(report)
@@ -198,7 +153,7 @@ class EnvPage(BasePage):
         self.lbl["hpm"].setText(
             f"探测到 {len(report.hpm_sdks)} 套 sdk_env：" + " | ".join(s.display_label for s in report.hpm_sdks)
             if report.hpm_sdks
-            else "未检测到先楫 HPM sdk_env（如需开发 HPM6750 等 RISC-V，可在第 3 页下载）"
+            else "未检测到先楫 HPM sdk_env（如需开发 HPM6750 等 RISC-V，可在「工具链与离线包」页下载）"
         )
         self.lbl["proxy"].setText(
             f"已启用（只读检测）：{report.proxy.url}" if report.proxy.enabled and report.proxy.url else "未启用系统代理（直连；已校验哈希的文件会自动走国内镜像）"
@@ -239,38 +194,6 @@ class EnvPage(BasePage):
             self.tbl_hw.setItem(row, 0, QTableWidgetItem(dev.kind))
             self.tbl_hw.setItem(row, 1, QTableWidgetItem(dev.name))
             self.tbl_hw.setItem(row, 2, QTableWidgetItem(dev.port or dev.recommended_interface))
-        self._sync_ocd_from_state()
-
-    def _run_handshake(self) -> None:
-        ocd = self.ed_ocd.text().strip() or self.state.paths.openocd
-        if not ocd or not Path(ocd).is_file():
-            self.info("提示", "请先填写有效的 openocd.exe 路径（或等待体检自动填充）。")
-            return
-        iface = self.cb_iface.currentText().strip()
-        target = self.cb_target.currentText().strip()
-        self.lbl_handshake.setStyleSheet("")
-        self.lbl_handshake.setText("正在执行 OpenOCD 探测...")
-
-        def _done(res) -> None:
-            self.state.last_handshake = res
-            color = {"CONNECTED": "#1A7F37", "PROBE_ONLY": "#9A6700"}.get(res.status, "#CF222E")
-            self.lbl_handshake.setStyleSheet(f"color: {color}; font-weight: 600;")
-            self.lbl_handshake.setText(f"{res.summary}\n{res.detail}")
-            self.log(f"OpenOCD 握手结果 [{res.status}]：{res.summary}")
-            if res.raw_output:
-                self.log(res.raw_output)
-
-        def _err(exc: BaseException, _t: str) -> None:
-            self.lbl_handshake.setText(f"测试异常：{exc}")
-
-        self.run_task(
-            "probe",
-            "OpenOCD 硬件握手测试",
-            lambda c: test_openocd_handshake(ocd, iface, target, cancel=c.cancel),
-            _done,
-            [self.btn_handshake],
-            _err,
-        )
 
     def _open_acceptance_dialog(self) -> None:
         report = self.state.env_report

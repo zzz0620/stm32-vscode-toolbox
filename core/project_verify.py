@@ -175,4 +175,12 @@ def verify_project_build_and_clangd(
     )
 
 
-__all__ = ["ProjectVerifyResult", "verify_project_build_and_clangd", "TaskCancelled"]
+def format_verify_message(res: ProjectVerifyResult, build_title: str) -> str:
+    """试编 + clangd 验收结果的展示文本（STM32 / HPM / SES 页面共用）。"""
+    files = ", ".join(res.clangd_checked_files) or "无"
+    tag = "全部通过" if res.ok else "存在未通过项"
+    clangd_txt = "0 errors（零红线）" if res.clangd_ok else f"{res.clangd_error_count} 个错误"
+    return f"验收结果：{tag}\n\n1. {build_title}：{res.build_summary}\n2. clangd 抽检（{files}）：{clangd_txt}\n\nclangd 详情：\n{res.clangd_output}"
+
+
+__all__ = ["ProjectVerifyResult", "format_verify_message", "verify_project_build_and_clangd", "TaskCancelled"]

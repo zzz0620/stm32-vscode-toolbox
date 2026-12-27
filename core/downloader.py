@@ -729,7 +729,7 @@ def prepend_dirs_to_user_path(
         raise ValueError(
             f"写入后 User PATH 将达到 {len(new_path)} 字符，超过 {USER_PATH_SAFE_LIMIT} 字符"
             "（Windows「编辑环境变量」对话框与部分安装程序在此处会截断 PATH）。"
-            "请先清理无效的 User PATH 条目，或改为在第 4 页给 VS Code 配置工具绝对路径。"
+            "请先清理无效的 User PATH 条目，或改为在「VS Code 设置」页给 VS Code 配置工具绝对路径。"
         )
     snap = backup_mgr.backup_user_path(
         old_path,

@@ -12,7 +12,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
-from core.hpm_support import HpmSdkInstallation, detect_hpm_sdks
+from core.flash_ops import HandshakeResult
+from core.hpm.sdk import HpmSdkInstallation, detect_hpm_sdks
 from core.jsonc import read_jsonc_file
 from core.paths import (
     default_tools_root,  # noqa: F401  兼容旧导入路径
@@ -131,15 +132,6 @@ class HardwareDevice:
     port: str = ""
     pnp_id: str = ""
     recommended_interface: str = ""
-
-
-@dataclass
-class HandshakeResult:
-    status: str  # "CONNECTED" | "PROBE_ONLY" | "NO_PROBE" | "ERROR"
-    summary: str
-    detail: str
-    command: str
-    raw_output: str
 
 
 @dataclass
@@ -804,104 +796,6 @@ def scan_hardware() -> tuple[list[HardwareDevice], list[HardwareDevice]]:
     return probes, com_ports
 
 
-def test_openocd_handshake(
-    openocd_path: str,
-    interface_cfg: str = "interface/cmsis-dap.cfg",
-    target_cfg: str = "target/stm32h7x.cfg",
-    timeout: float = 8.0,
-    cancel: Optional[CancelToken] = None,
-) -> HandshakeResult:
-    """执行 OpenOCD 硬件握手探测，并输出清晰中文诊断结论。"""
-    exe = Path(openocd_path)
-    if not exe.is_file():
-        return HandshakeResult(
-            status="ERROR",
-            summary="OpenOCD 路径无效",
-            detail=f"未找到可执行文件：{openocd_path}",
-            command="",
-            raw_output="",
-        )
-
-    cmd = [
-        str(exe),
-        "-f",
-        interface_cfg,
-        "-f",
-        target_cfg,
-        "-c",
-        "init; targets; shutdown",
-    ]
-    cmd_str = " ".join(f'"{c}"' if " " in c else c for c in cmd)
-    code, out, err = _run_hidden(cmd, timeout=timeout, cancel=cancel)
-    raw = "\n".join(x for x in (out, err) if x).strip()
-    low = raw.lower()
-
-    if code == 0 and ("cortex" in low or "dpidr" in low or "targetname" in low or "halted" in low or "running" in low):
-        dpidr = re.search(r"SWD DPIDR\s+(0x[0-9a-fA-F]+)", raw)
-        chip_hint = f"（SWD DPIDR: {dpidr.group(1)}）" if dpidr else ""
-        return HandshakeResult(
-            status="CONNECTED",
-            summary=f"连上芯片：OpenOCD 与目标 MCU 握手成功{chip_hint}",
-            detail=f"下载器配置 {interface_cfg} 与目标 {target_cfg} 通信正常，可直接烧录或进入 Cortex-Debug 调试。",
-            command=cmd_str,
-            raw_output=raw,
-        )
-
-    no_probe_patterns = (
-        "unable to find a matching cmsis-dap",
-        "open failed",
-        "libusb_error",
-        "no st-link",
-        "cannot find j-link",
-        "unable to open",
-    )
-    if any(p in low for p in no_probe_patterns):
-        return HandshakeResult(
-            status="NO_PROBE",
-            summary="未检测到下载器",
-            detail="OpenOCD 未能打开所选 USB 调试器。请检查 USB 连接、驱动（WinUSB/ST-Link）以及接口配置是否匹配。",
-            command=cmd_str,
-            raw_output=raw,
-        )
-
-    probe_only_patterns = (
-        "error connecting dp",
-        "init mode failed",
-        "dp initialization failed",
-        "could not find a target",
-        "examining",
-        "cmsis-dap: swd supported",
-        "stlink",
-        "j-link",
-        "clock speed",
-    )
-    if any(p in low for p in probe_only_patterns):
-        return HandshakeResult(
-            status="PROBE_ONLY",
-            summary="只连上下载器，未检测到目标芯片",
-            detail="已成功打开调试器，但无法与 MCU SWD 通信。请检查目标板供电（3.3V）、SWDIO/SWCLK/GND 接线，或按住 RESET 重试。",
-            command=cmd_str,
-            raw_output=raw,
-        )
-
-    if "can't find" in low and ".cfg" in low:
-        return HandshakeResult(
-            status="ERROR",
-            summary="OpenOCD 缺少目标或接口脚本（疑似裁剪版）",
-            detail="OpenOCD 找不到指定的 .cfg 文件，请切换为完整版 xPack OpenOCD 0.12。",
-            command=cmd_str,
-            raw_output=raw,
-        )
-
-    return HandshakeResult(
-        status="ERROR",
-        summary=f"握手未通过（退出码 {code}）",
-        detail="请展开下方原始日志排查具体报错原因。",
-        command=cmd_str,
-        raw_output=raw,
-    )
-
-
 def detect_cubemx() -> CubeMXInfo:
     """只读检测本机 STM32CubeMX 安装路径。"""
     rel = Path("STMicroelectronics") / "STM32Cube" / "STM32CubeMX" / "STM32CubeMX.exe"
@@ -979,7 +873,7 @@ def compute_readiness_summary(report: EnvironmentReport) -> list[tuple[str, str,
         ver = f"{cl_set.version} " if cl_set.version else ""
         summary.append(("代码补全", "ok", f"{ver}就绪（VS Code 已指定 clangd.path，无需加入 PATH）"))
     elif cl and cl.found:
-        summary.append(("代码补全", "warn", "本机已装但未进 PATH（可在第 4 页写绝对路径）"))
+        summary.append(("代码补全", "warn", "本机已装但未进 PATH（可在「VS Code 设置」页写绝对路径）"))
     else:
         summary.append(("代码补全", "err", "未安装 clangd"))
 
@@ -992,7 +886,7 @@ def compute_readiness_summary(report: EnvironmentReport) -> list[tuple[str, str,
     elif ocd_set is not None and ocd_set.status == "ok":
         summary.append(("OpenOCD", "ok", "完整版已在 VS Code 中指定（PATH 里的裁剪版/HPM 版不影响 F5 与烧录任务）"))
     elif has_full_ocd:
-        summary.append(("OpenOCD", "warn", "已有完整版，但 PATH 中存在裁剪版冲突（第 4 页写绝对路径可规避）"))
+        summary.append(("OpenOCD", "warn", "已有完整版，但 PATH 中存在裁剪版冲突（在「VS Code 设置」页写绝对路径可规避）"))
     else:
         summary.append(("OpenOCD", "err", "缺少完整版 OpenOCD 0.12"))
 
@@ -1117,7 +1011,7 @@ def generate_newcomer_acceptance_report(
         if ext_summary.get("conflict_count", 0) > 0:
             blocking_items.append(f"存在 {ext_summary['conflict_count']} 个与 clangd 冲突的插件（建议卸载）")
     else:
-        lines.append("- **VS Code 插件**：未扫描（建议切到第 2 页刷新后再导出）")
+        lines.append("- **VS Code 插件**：未扫描（建议切到「VS Code 插件」页刷新后再导出）")
 
     lines.extend(["", "## 4. 硬件下载器与 OpenOCD 握手"])
     if env_report.probes:
@@ -1131,7 +1025,7 @@ def generate_newcomer_acceptance_report(
     if handshake_result is not None:
         lines.append(f"- **OpenOCD 握手结果**：`[{handshake_result.status}]` {handshake_result.summary}")
     else:
-        lines.append("- **OpenOCD 握手结果**：未执行（连板后可在第 1 页点击“执行硬件握手测试”）")
+        lines.append("- **OpenOCD 握手结果**：未执行（连板后可在「烧录与调试」页点击“连接测试”）")
 
     lines.extend(["", "## 5. 验收结论"])
     if not blocking_items:

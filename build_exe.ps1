@@ -39,7 +39,7 @@ if (-not $OutputName) { $OutputName = "STM32_VSCode_Toolbox_v$Version" }
 if (-not $SkipTests) {
     Write-Host "[2/4] 运行自动化测试..." -ForegroundColor Cyan
     $env:QT_QPA_PLATFORM = "offscreen"
-    & $Python -B -m unittest tests.test_core tests.test_ui
+    & $Python -B -m unittest tests.test_core tests.test_ui tests.test_features
     if ($LASTEXITCODE -ne 0) { Write-Host "测试未通过，已停止打包。" -ForegroundColor Red; exit $LASTEXITCODE }
 } else {
     Write-Host "[2/4] 已按参数跳过测试" -ForegroundColor Yellow

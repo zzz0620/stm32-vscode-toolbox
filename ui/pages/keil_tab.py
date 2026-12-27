@@ -1,4 +1,4 @@
-"""子页 5.5：旧 Keil (.uvprojx) 迁移、Keil → GCC 兼容体检与 CMSIS-DSP 编库。"""
+"""「STM32 工程」子页：旧 Keil (.uvprojx) 迁移、Keil → GCC 兼容体检与 CMSIS-DSP 编库。"""
 
 from __future__ import annotations
 
@@ -101,6 +101,11 @@ class KeilTab(BasePage):
         self.cb_target.blockSignals(True)
         self.cb_target.clear()
         self.cb_target.blockSignals(False)
+
+    def set_project(self, path: str) -> None:
+        """一键识别跳转过来时调用。"""
+        self.ed_uv.setText(path)
+        self._parse()
 
     def _browse_uv(self) -> None:
         chosen, _ = QFileDialog.getOpenFileName(self, "选择 Keil .uvprojx", self.dialog_dir(self.ed_uv.text().strip()), "Keil Project (*.uvprojx)")
@@ -230,7 +235,7 @@ class KeilTab(BasePage):
             return
         gcc_bin = self.state.paths.arm_bin
         if not gcc_bin or not (Path(gcc_bin) / "arm-none-eabi-gcc.exe").is_file():
-            self.warn("提示", "未定位到 arm-none-eabi-gcc bin 目录，请在第 4 页填写。")
+            self.warn("提示", "未定位到 arm-none-eabi-gcc bin 目录，请在「VS Code 设置」页填写。")
             return
         proj = str(Path(cm).parent)
         mcpu = self._core_override() or (self.parsed.mcpu if self.parsed else "")

@@ -1,4 +1,4 @@
-"""VS Code 全局体感配置、Keil F7/F8 快捷键与战队标准预设导入导出模块。
+"""VS Code 全局体感配置（settings.json）与战队标准预设导入导出模块（快捷键见 core.keybind）。
 
 安全约束：
 1. 读写 settings.json / keybindings.json 兼容 JSONC 注释与尾随逗号，并原位修改以保留注释与排版；
@@ -16,15 +16,9 @@ from typing import Any, Optional
 
 from core.backup import BackupManager
 from core.extensions import RECOMMENDED_BUNDLE
-from core.jsonc import (
-    merge_jsonc_array_file,
-    merge_jsonc_object_file,
-    preview_object_merge,
-    read_jsonc_file,
-    write_json_atomic,
-)
+from core.jsonc import merge_jsonc_object_file, preview_object_merge, read_jsonc_file, write_json_atomic
 from core.paths import default_tools_root
-from core.vscode_workspace import CLANGD_BASE_ARGS
+from core.vscode_workspace import CLANGD_BASE_ARGS, to_posix
 
 
 @dataclass
@@ -72,10 +66,6 @@ class TeamPreset:
     settings_options: dict[str, bool] = field(default_factory=lambda: asdict(SettingsOptions()))
 
 
-def _to_posix(path_str: str) -> str:
-    return path_str.replace("\\", "/") if path_str else ""
-
-
 def build_settings_patch(
     options: SettingsOptions,
     paths: ToolchainPathHints,
@@ -87,7 +77,7 @@ def build_settings_patch(
 
     if options.apply_clangd:
         if paths.clangd_path:
-            patch["clangd.path"] = _to_posix(paths.clangd_path)
+            patch["clangd.path"] = to_posix(paths.clangd_path)
         # 不再写全局 --compile-commands-dir，统一由各工程目录 .clangd 内的 CompilationDatabase 自治（兼容多板 Monorepo）
         patch["clangd.arguments"] = list(CLANGD_BASE_ARGS)
 
@@ -97,14 +87,14 @@ def build_settings_patch(
         if paths.ninja_path:
             # 保留用户原有的 cmake.configureSettings 其他键值
             merged_cfg = dict(existing.get("cmake.configureSettings") or {})
-            merged_cfg["CMAKE_MAKE_PROGRAM"] = _to_posix(paths.ninja_path)
+            merged_cfg["CMAKE_MAKE_PROGRAM"] = to_posix(paths.ninja_path)
             patch["cmake.configureSettings"] = merged_cfg
 
     if options.apply_cortex_debug:
         if paths.openocd_path:
-            patch["cortex-debug.openocdPath"] = _to_posix(paths.openocd_path)
+            patch["cortex-debug.openocdPath"] = to_posix(paths.openocd_path)
         if paths.arm_gcc_bin_dir:
-            patch["cortex-debug.armToolchainPath"] = _to_posix(paths.arm_gcc_bin_dir)
+            patch["cortex-debug.armToolchainPath"] = to_posix(paths.arm_gcc_bin_dir)
 
     if options.apply_material_icon_fix:
         patch["material-icon-theme.opacity"] = 1
@@ -135,25 +125,25 @@ def build_settings_patch(
 
     if options.apply_embedded_path_vars:
         if paths.segger_embuild_path:
-            patch["embedded.seggerEmBuildPath"] = _to_posix(paths.segger_embuild_path)
+            patch["embedded.seggerEmBuildPath"] = to_posix(paths.segger_embuild_path)
         if paths.riscv_gdb_path:
-            patch["embedded.riscvGdbPath"] = _to_posix(paths.riscv_gdb_path)
+            patch["embedded.riscvGdbPath"] = to_posix(paths.riscv_gdb_path)
         if paths.default_svd_path:
-            patch["embedded.defaultSvdPath"] = _to_posix(paths.default_svd_path)
+            patch["embedded.defaultSvdPath"] = to_posix(paths.default_svd_path)
         if paths.svd_dir:
-            patch["embedded.svdDir"] = _to_posix(paths.svd_dir)
+            patch["embedded.svdDir"] = to_posix(paths.svd_dir)
         elif paths.default_svd_path:
-            patch["embedded.svdDir"] = _to_posix(str(Path(paths.default_svd_path).parent))
+            patch["embedded.svdDir"] = to_posix(str(Path(paths.default_svd_path).parent))
         if paths.hpm_openocd_path:
-            patch["embedded.hpmOpenocdPath"] = _to_posix(paths.hpm_openocd_path)
+            patch["embedded.hpmOpenocdPath"] = to_posix(paths.hpm_openocd_path)
         if paths.hpm_openocd_scripts_dir:
-            patch["embedded.hpmOpenocdScriptsDir"] = _to_posix(paths.hpm_openocd_scripts_dir)
+            patch["embedded.hpmOpenocdScriptsDir"] = to_posix(paths.hpm_openocd_scripts_dir)
         if paths.hpm_sdk_base:
-            patch["embedded.hpmSdkBase"] = _to_posix(paths.hpm_sdk_base)
+            patch["embedded.hpmSdkBase"] = to_posix(paths.hpm_sdk_base)
         if paths.riscv_toolchain_dir:
-            patch["embedded.riscvToolchainDir"] = _to_posix(paths.riscv_toolchain_dir)
+            patch["embedded.riscvToolchainDir"] = to_posix(paths.riscv_toolchain_dir)
         if paths.hpm_ninja_path:
-            patch["embedded.hpmNinjaPath"] = _to_posix(paths.hpm_ninja_path)
+            patch["embedded.hpmNinjaPath"] = to_posix(paths.hpm_ninja_path)
 
     return patch
 
@@ -266,34 +256,6 @@ def inspect_settings_status(
     return status_map
 
 
-def inspect_keybindings_status(keybindings_path: Path | str) -> dict[str, str]:
-    """只读检测 keybindings.json 中 F7 / F8 的当前绑定状态。"""
-    try:
-        existing = read_jsonc_file(keybindings_path, default=[])
-    except Exception:
-        existing = []
-    if not isinstance(existing, list):
-        existing = []
-
-    result: dict[str, str] = {}
-    for key, expected_cmd in (("f7", "workbench.action.tasks.build"), ("f8", "workbench.action.tasks.runTask")):
-        found = [
-            item
-            for item in existing
-            if isinstance(item, dict) and str(item.get("key", "")).strip().lower() == key
-        ]
-        if not found:
-            result[key] = f"{key.upper()}：未绑定"
-        elif any(item.get("command") == expected_cmd for item in found):
-            item = next(x for x in found if x.get("command") == expected_cmd)
-            extra = f" -> {item['args']}" if item.get("args") else ""
-            result[key] = f"{key.upper()}：已生效 ({expected_cmd}{extra})"
-        else:
-            cmds = ", ".join(str(x.get("command", "")) for x in found)
-            result[key] = f"{key.upper()}：已有其他绑定 ({cmds})，应用时将跳过保护"
-    return result
-
-
 def preview_settings_changes(
     settings_path: Path | str,
     options: SettingsOptions,
@@ -362,107 +324,6 @@ def apply_vscode_settings(
     snap = backup_mgr.backup_file(target, tag="vscode_settings", description="修改 VS Code settings.json 前自动快照")
     result = merge_jsonc_object_file(target, patch)
     return snap.snapshot_id, list(patch.keys()), result.preserved_format or not result.had_comments
-
-
-def apply_keil_keybindings(
-    keybindings_path: Path | str,
-    probe_type: str,
-    backup_mgr: BackupManager,
-    task_prefix: str = "",
-) -> tuple[str, list[str], list[str], bool]:
-    """绑定 Keil 肌肉记忆快捷键 F7（编译）与 F8（编译并烧录），不覆盖已有冲突绑定。
-
-    task_prefix：Monorepo 中工程任务名带前缀（如 "board_f4: "）时传入，F8 才能找到对应的烧录任务。
-    返回 (snapshot_id, applied_messages, conflict_messages, comments_preserved)。
-    """
-    target = Path(keybindings_path)
-    existing = read_jsonc_file(target, default=[])
-    if not isinstance(existing, list):
-        raise ValueError(f"keybindings.json 根节点不是 JSON 数组：{target}")
-
-    prefix = task_prefix.strip()
-    if prefix and not prefix.endswith(" "):
-        prefix += " "
-    flash_task_label = prefix + (
-        "Flash (OpenOCD ST-Link)" if probe_type.lower().startswith("stlink") else "Flash (OpenOCD DAP-Link)"
-    )
-    own_flash_labels = {
-        p + lbl
-        for p in {"", prefix}
-        for lbl in ("Flash (OpenOCD ST-Link)", "Flash (OpenOCD DAP-Link)")
-    }
-
-    desired = [
-        {
-            "key": "f7",
-            "command": "workbench.action.tasks.build",
-        },
-        {
-            "key": "f8",
-            "command": "workbench.action.tasks.runTask",
-            "args": flash_task_label,
-        },
-    ]
-
-    snap = backup_mgr.backup_file(target, tag="vscode_keybindings", description="绑定 Keil F7/F8 快捷键前自动快照")
-    updated = [dict(item) if isinstance(item, dict) else item for item in existing]
-    original_len = len(updated)
-    applied: list[str] = []
-    conflicts: list[str] = []
-
-    for rule in desired:
-        key_low = rule["key"].lower()
-        matching_indices = [
-            idx
-            for idx, item in enumerate(updated)
-            if isinstance(item, dict) and str(item.get("key", "")).strip().lower() == key_low
-        ]
-
-        if not matching_indices:
-            updated.append(rule)
-            desc = f"{rule['key'].upper()} -> {rule['command']}" + (
-                f" ({rule['args']})" if "args" in rule else ""
-            )
-            applied.append(f"新增绑定：{desc}")
-            continue
-
-        # 只有「工具箱自己写过的绑定」才允许更新：命令相同，且（F7 无 args / F8 的 args 是工具箱的烧录任务名）。
-        # 用户自己的 runTask 绑定（args 指向别的任务）一律视为冲突并保留。
-        same_cmd_idx = None
-        for idx in matching_indices:
-            item = updated[idx]
-            if item.get("command") != rule["command"]:
-                continue
-            if "args" in rule:
-                if item.get("args") in own_flash_labels:
-                    same_cmd_idx = idx
-                    break
-            elif not item.get("args"):
-                same_cmd_idx = idx
-                break
-
-        if same_cmd_idx is not None:
-            new_rule = dict(rule)
-            if updated[same_cmd_idx].get("when"):
-                new_rule["when"] = updated[same_cmd_idx]["when"]
-            updated[same_cmd_idx] = new_rule
-            desc = f"{rule['key'].upper()} -> {rule['command']}" + (
-                f" ({rule['args']})" if "args" in rule else ""
-            )
-            applied.append(f"更新同类绑定：{desc}")
-        else:
-            existing_cmds = [
-                str(updated[i].get("command", "")) + (f"({updated[i]['args']})" if updated[i].get("args") else "")
-                for i in matching_indices
-            ]
-            conflicts.append(
-                f"跳过 {rule['key'].upper()}：已存在你自己的绑定 {', '.join(existing_cmds)}（按安全规则保留原绑定）"
-            )
-
-    replacements = {i: updated[i] for i in range(original_len) if updated[i] != existing[i]}
-    appends = updated[original_len:]
-    result = merge_jsonc_array_file(target, replacements, appends)
-    return snap.snapshot_id, applied, conflicts, result.preserved_format or not result.had_comments
 
 
 def export_team_preset(preset: TeamPreset, dest_path: Path | str) -> Path:

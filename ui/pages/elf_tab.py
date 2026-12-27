@@ -1,4 +1,4 @@
-"""子页 5.2：Flash/RAM 占用分析与 STM32H7 审计。"""
+"""「烧录与调试」子页：Flash/RAM 占用分析与 STM32H7 审计。"""
 
 from __future__ import annotations
 

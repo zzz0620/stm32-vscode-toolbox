@@ -1,4 +1,4 @@
-"""第 4 页：VS Code 全局体感配置、核心工具路径、Keil 快捷键与战队预设。"""
+"""导航页「VS Code 设置」：核心工具路径、全局 settings.json 体感配置、统一快捷键与战队预设。"""
 
 from __future__ import annotations
 
@@ -61,7 +61,7 @@ class VSCodeConfigPage(BasePage):
         layout = QVBoxLayout(body)
         layout.setContentsMargins(14, 12, 14, 10)
         layout.setSpacing(10)
-        layout.addWidget(title_label("VS Code 体感配置、Keil 快捷键与战队预设"))
+        layout.addWidget(title_label("VS Code 体感配置、统一快捷键与战队预设"))
 
         path_box = group("核心工具路径（体检自动填充，可手动修改；其余页面统一读取这里的值）")
         pform = QFormLayout(path_box)
@@ -261,7 +261,7 @@ class VSCodeConfigPage(BasePage):
             self.info("无需修改", "勾选的配置都已是推荐值，没有需要写入的内容。")
             return
         note = "\n".join(ln for ln in lines if ln.startswith(("[注意]", "[格式]", "[安全保留]")))
-        if not self.ask("确认写入全局 settings.json", f"将修改 {vc.settings_json}：\n\n" + "\n".join(changes[:20]) + f"\n\n{note}\n\n写入前会自动备份，可在第 6 页还原。"):
+        if not self.ask("确认写入全局 settings.json", f"将修改 {vc.settings_json}：\n\n" + "\n".join(changes[:20]) + f"\n\n{note}\n\n写入前会自动备份，可在「备份回滚」页还原。"):
             return
         try:
             snap_id, keys, kept = apply_vscode_settings(vc.settings_json, opts, hints, self.backup_mgr)

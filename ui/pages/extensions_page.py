@@ -1,4 +1,4 @@
-"""第 2 页：VS Code 插件管理。"""
+"""导航页「VS Code 插件」：插件冲突 / 冗余 / 孤儿目录清理与核心全家桶安装。"""
 
 from __future__ import annotations
 

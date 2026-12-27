@@ -20,12 +20,12 @@ from __future__ import annotations
 import os
 import re
 import shutil
-import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
-from core.hpm_support import EmProjectInfo, parse_emproject
+from core.hpm.common import SKIP_DIRS
+from core.hpm.ses import EmProjectInfo, parse_emproject, ses_config_attrs
 
 _LD_TO_BUILD = {
     "flash_xip": "flash_xip",
@@ -54,22 +54,7 @@ _DSP_FALLBACK = {
     "atan_f32": ("float x", "return atanf(x);"),
     "atan2_f32": ("float y, float x", "return atan2f(y, x);"),
 }
-_SKIP_PROJECT = {"Output", "build", ".cache", ".vscode", ".git", "__pycache__"}
 _VENDOR_DIR = "ses_sdk"
-
-
-def ses_config_attrs(emp: Path | str, config: str) -> dict[str, str]:
-    """合并 solution / project 两级的 Common 与所选配置属性（后者覆盖前者）。"""
-    root = ET.parse(emp).getroot()
-    out: dict[str, str] = {}
-    for el in (root, root.find("project")):
-        if el is None:
-            continue
-        for name in ("Common", config):
-            for c in el.findall("configuration"):
-                if c.get("Name") == name:
-                    out.update(c.attrib)
-    return out
 
 
 def _real_child(parent: Path, name_lower: str) -> Optional[Path]:
@@ -346,13 +331,13 @@ def convert_ses_project(plan: SesPlan, dest_repo: Path) -> tuple[Path, list[str]
     sdk_name = plan.sdk_support.name.lower() if plan.sdk_support else ""
 
     def ignore_project(d: str, names: list[str]) -> set[str]:
-        skip = {n for n in names if n in _SKIP_PROJECT or n.lower() == sdk_name or n.lower().endswith((".emsession", ".emproject", ".jlink"))}
+        skip = {n for n in names if n in SKIP_DIRS or n.lower() == sdk_name or n.lower().endswith((".emsession", ".emproject", ".jlink"))}
         if Path(d).resolve() == plan.project_dir.resolve():
             skip |= {n for n in names if n == "compile_commands.json"}
         return skip
 
     def ignore_lib(_d: str, names: list[str]) -> set[str]:
-        return {n for n in names if n in _SKIP_PROJECT}
+        return {n for n in names if n in SKIP_DIRS}
 
     for d in plan.copy_dirs:
         dst = dest_repo / d.relative_to(plan.common_root)
@@ -414,4 +399,4 @@ def convert_ses_project(plan: SesPlan, dest_repo: Path) -> tuple[Path, list[str]
     return proj, notes
 
 
-__all__ = ["SesCore", "SesPlan", "convert_ses_project", "plan_ses_project", "ses_config_attrs"]
+__all__ = ["SesCore", "SesPlan", "convert_ses_project", "plan_ses_project"]

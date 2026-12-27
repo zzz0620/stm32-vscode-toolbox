@@ -18,16 +18,15 @@ from pathlib import Path
 from typing import Optional
 
 from core.backup import BackupManager
-from core.hpm_board import HpmBoard, _board_in_dir, list_hpm_boards, parse_board_yaml
-from core.hpm_pinmux import PinmuxResult, generate_pinmux, parse_hpmpc
+from core.hpm.board import HpmBoard, board_in_dir, list_hpm_boards, parse_board_yaml, soc_dir
+from core.hpm.common import BUILD_DIR_RE, SCAN_SKIP_DIRS, is_sdk_header
+from core.hpm.ses import parse_emproject
+from core.hpm.pinmux import PinmuxResult, generate_pinmux, parse_hpmpc
 from core.paths import app_home
 from core.textio import write_text_atomic
 
 PINMUX_EXTENSION_ID = "HPMicro.hpm-pinmux-tool"
 _BOARD_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
-_SKIP_SCAN = {".git", "node_modules", "build", "Output", ".cache", "__pycache__", ".vscode", "doc", "docs"}
-_BUILD_DIR_RE = re.compile(r".+_(flash|ram)\w*_(debug|release)$", re.I)
-_SDK_HEADER_PREFIXES = ("hpm_", "board", "pinmux", "clock", "std", "math", "string", "FreeRTOS", "task", "usb", "assert")
 
 
 def library_dir() -> Path:
@@ -48,7 +47,7 @@ def list_library_boards() -> list[HpmBoard]:
     out = []
     for d in sorted(root.iterdir()):
         if d.is_dir():
-            b = _board_in_dir(d, custom=True)
+            b = board_in_dir(d, custom=True)
             if b:
                 out.append(b)
     return out
@@ -143,8 +142,6 @@ def _ses_compiled_boards(sdk_support_boards: Path, cache: dict[Path, Optional[se
     except OSError:
         emps = []
     if emps:
-        from core.hpm_support import parse_emproject
-
         names = set()
         for emp in emps:
             try:
@@ -174,7 +171,7 @@ def find_board_dirs(root: Path | str, max_depth: int = 6, sdk_board_names: set[s
         dp = Path(d)
         if len(dp.parts) - base_depth >= max_depth:
             subs[:] = []
-        subs[:] = [s for s in subs if s not in _SKIP_SCAN and not _BUILD_DIR_RE.match(s) and s != "hpm_sdk"]
+        subs[:] = [s for s in subs if s not in SCAN_SKIP_DIRS and not BUILD_DIR_RE.match(s) and s != "hpm_sdk"]
         if not _is_board_dir(dp) or dp.name.lower() in sdk_names:
             continue
         if dp.parent.name.lower() == "boards" and dp.parent.parent.name.lower() == "sdk_support":
@@ -237,7 +234,7 @@ def _external_includes(board_dir: Path) -> list[str]:
             continue
         for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
             m = re.match(r'\s*#\s*include\s+"([^"]+)"', line)
-            if m and not m.group(1).startswith(_SDK_HEADER_PREFIXES):
+            if m and not is_sdk_header(m.group(1)):
                 out.append(f"{f}: {m.group(1)}")
     return out
 
@@ -262,7 +259,7 @@ def guard_external_includes(board_dir: Path | str) -> list[str]:
         for i, line in enumerate(lines):
             m = re.match(r'\s*#\s*include\s+"([^"]+)"', line)
             prev = out[-1] if out else ""
-            if m and not m.group(1).startswith(_SDK_HEADER_PREFIXES) and not (board_dir / m.group(1)).is_file() and _GUARD_MARK not in prev:
+            if m and not is_sdk_header(m.group(1)) and not (board_dir / m.group(1)).is_file() and _GUARD_MARK not in prev:
                 out += [f'#if __has_include("{m.group(1)}") /* {_GUARD_MARK} */', line, "#endif"]
                 hit.append(m.group(1))
             else:
@@ -280,8 +277,6 @@ _SDK_RENAMES = [
 
 
 def _fix_sdk_renames(board_dir: Path, sdk_base: Path | str, soc: str) -> list[str]:
-    from core.hpm_board import soc_dir
-
     sd = soc_dir(sdk_base, soc)
     if sd is None:
         return []
@@ -381,7 +376,7 @@ def import_board_dir(
     finally:
         if tmp.exists():
             shutil.rmtree(tmp, ignore_errors=True)
-    b = _board_in_dir(dest, custom=True)
+    b = board_in_dir(dest, custom=True)
     if b is None:
         raise RuntimeError(f"导入后仍无法识别板卡 {dest}")
     write_board_note(dest, {"source": str(src), "source_hash": board_source_hash(src)})

@@ -74,14 +74,9 @@ from core.extensions import (
     find_orphan_extension_dirs,
 )
 from core.flash_ops import build_openocd_command, run_openocd_firmware_op
-from core.hpm_support import (
-    HpmSdkInstallation,
-    detect_hpm_sdks,
-    generate_hpm_vscode_project_config,
-    generate_ses_clangd_and_compile_commands,
-    generate_ses_vscode_tasks_and_launch,
-    parse_emproject,
-)
+from core.hpm.sdk import HpmSdkInstallation, detect_hpm_sdks
+from core.hpm.ses import generate_ses_clangd_and_compile_commands, generate_ses_vscode_tasks_and_launch, parse_emproject
+from core.hpm.workspace import generate_hpm_vscode_project_config
 from core.jsonc import merge_jsonc_array_text, merge_jsonc_object_text, parse_jsonc, read_jsonc_file
 from core.keil_migrate import (
     build_cmsis_dsp_gcc_static_lib,
@@ -108,11 +103,9 @@ from core.vscode_config import (
     SettingsOptions,
     TeamPreset,
     ToolchainPathHints,
-    apply_keil_keybindings,
     apply_vscode_settings,
     export_team_preset,
     import_team_preset,
-    inspect_keybindings_status,
     inspect_settings_status,
     preview_settings_changes,
 )
@@ -358,25 +351,26 @@ class TestDownloader(unittest.TestCase):
 
 # ======================================================================
 class TestVSCodeConfig(unittest.TestCase):
-    def test_keybindings_conflict_protection_and_comment_only_file(self) -> None:
+    def test_keybindings_keep_user_binding_and_comment_only_file(self) -> None:
+        from core.keybind import apply_keys
+
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             mgr = BackupManager(tmp / "backups")
             kb = tmp / "keybindings.json"
             kb.write_text('[\n  // 已有自定义 f7\n  {"key": "f7", "command": "my.custom.action"},\n]\n', encoding="utf-8")
-            _, applied, conflicts, kept = apply_keil_keybindings(kb, "cmsis-dap", mgr)
+            with self.assertRaises(ValueError):  # 用户自己的 F7 不能被占用
+                apply_keys(kb, {"build": "f7", "flash": "f8", "debug": "f5"}, mgr)
+            _, _, kept = apply_keys(kb, {"build": "ctrl+alt+b", "flash": "f8", "debug": "f5"}, mgr)
             self.assertTrue(kept)
-            self.assertEqual(len(conflicts), 1)
-            self.assertEqual(len(applied), 1)
             self.assertIn("// 已有自定义 f7", kb.read_text(encoding="utf-8"))
             loaded = read_jsonc_file(kb)
             self.assertEqual([x for x in loaded if x["key"] == "f7"][0]["command"], "my.custom.action")
-            self.assertEqual([x for x in loaded if x["key"] == "f8"][0]["args"], "Flash (OpenOCD DAP-Link)")
 
             kb2 = tmp / "kb2.json"
             kb2.write_text("// Place your key bindings in this file\n", encoding="utf-8")
-            _, applied2, conflicts2, _ = apply_keil_keybindings(kb2, "stlink", mgr)
-            self.assertEqual((len(applied2), conflicts2), (2, []))
+            _, msgs, _ = apply_keys(kb2, {"build": "f7", "flash": "f8", "debug": "f5"}, mgr)
+            self.assertEqual(len([x for x in read_jsonc_file(kb2) if isinstance(x, dict)]), 2)  # F5 是自带键，不写
 
     def test_preset_roundtrip_and_missing_tools_root(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -402,7 +396,9 @@ class TestVSCodeConfig(unittest.TestCase):
             self.assertIn("claudeCode.*", joined)
             kb = tmp / "kb.json"
             kb.write_text('[{"key": "f7", "command": "workbench.action.tasks.build"}]', encoding="utf-8")
-            self.assertIn("已生效", inspect_keybindings_status(kb)["f7"])
+            from core.keybind import current_keys
+
+            self.assertEqual(current_keys(kb)["build"], "f7")
 
 
 # ======================================================================
@@ -888,20 +884,20 @@ class TestReviewRegressions(unittest.TestCase):
     """独立复审发现问题的回归测试。"""
 
     def test_f8_user_runtask_binding_is_preserved(self) -> None:
+        from core.keybind import FLASH_TASK_LABEL, apply_keys
+
         with tempfile.TemporaryDirectory() as td:
             kb = Path(td) / "kb.json"
             user = {"key": "f8", "command": "workbench.action.tasks.runTask", "args": "My Deploy", "when": "editorTextFocus"}
             kb.write_text(json.dumps([user]), encoding="utf-8")
-            _, applied, conflicts, _ = apply_keil_keybindings(kb, "cmsis-dap", BackupManager(Path(td) / "b"))
-            self.assertTrue(any("F8" in c for c in conflicts))
-            loaded = read_jsonc_file(kb)
-            self.assertIn(user, loaded)
-            # 工具箱自己的旧绑定可以更新，并保留 when
-            kb.write_text(json.dumps([{"key": "f8", "command": "workbench.action.tasks.runTask", "args": "Flash (OpenOCD DAP-Link)", "when": "x"}]), encoding="utf-8")
-            _, applied, conflicts, _ = apply_keil_keybindings(kb, "stlink", BackupManager(Path(td) / "b"), task_prefix="board_f4:")
-            self.assertEqual(conflicts, [])
-            f8 = [x for x in read_jsonc_file(kb) if x["key"] == "f8"][0]
-            self.assertEqual((f8["args"], f8["when"]), ("board_f4: Flash (OpenOCD ST-Link)", "x"))
+            with self.assertRaises(ValueError):
+                apply_keys(kb, {"flash": "f8"}, BackupManager(Path(td) / "b"))
+            self.assertIn(user, read_jsonc_file(kb))
+            # 工具箱自己的旧绑定（含总仓前缀）改键时被替换
+            kb.write_text(json.dumps([{"key": "f8", "command": "workbench.action.tasks.runTask", "args": "board_f4: Flash (OpenOCD DAP-Link)"}]), encoding="utf-8")
+            apply_keys(kb, {"flash": "f8"}, BackupManager(Path(td) / "b"))
+            f8 = [x for x in read_jsonc_file(kb) if x["key"] == "f8"]
+            self.assertEqual([x["args"] for x in f8], [FLASH_TASK_LABEL])
 
     def test_cmake_defines_case_sensitive_and_literal_target(self) -> None:
         out, added = inject_items_into_cmake_text(
@@ -1024,7 +1020,7 @@ class TestHpmBoardsAndBuildType(unittest.TestCase):
     """回归：HPM 配置必须显式传 HPM_BUILD_TYPE（否则 SDK 默认 ram，掉电重启程序丢失）；板卡来自 SDK。"""
 
     def test_boards_build_types_and_samples(self) -> None:
-        from core.hpm_board import available_build_types, default_build_type, list_hpm_boards, list_hpm_samples, load_build_type_rules
+        from core.hpm.board import available_build_types, default_build_type, list_hpm_boards, list_hpm_samples, load_build_type_rules
 
         with tempfile.TemporaryDirectory() as td:
             sdk = _make_fake_hpm_sdk(Path(td))
@@ -1076,7 +1072,7 @@ class TestHpmBoardsAndBuildType(unittest.TestCase):
             self.assertEqual(generate_hpm_vscode_project_config(proj, sdk, "HPM6750 (单核 / EVK2)")["build_type"], "flash_xip")
 
     def test_create_project_copies_referenced_dirs(self) -> None:
-        from core.hpm_board import create_hpm_project, list_hpm_boards, list_hpm_samples
+        from core.hpm.board import create_hpm_project, list_hpm_boards, list_hpm_samples
 
         with tempfile.TemporaryDirectory() as td:
             sdk = _make_fake_hpm_sdk(Path(td) / "env")
@@ -1140,7 +1136,7 @@ class TestHpmPinsAndProjectFlow(unittest.TestCase):
         return b
 
     def test_signal_formats(self) -> None:
-        from core.hpm_pinmux import _split_signal
+        from core.hpm.pinmux import _split_signal
 
         for raw, want in (
             ("I2C.I2C0.SDA", ("I2C", "I2C0", "I2C0_SDA")),
@@ -1154,7 +1150,7 @@ class TestHpmPinsAndProjectFlow(unittest.TestCase):
             self.assertEqual(_split_signal(raw), want, raw)
 
     def test_generate_pinmux_keeps_handwritten_parts(self) -> None:
-        from core.hpm_pinmux import generate_pinmux, parse_hpmpc
+        from core.hpm.pinmux import generate_pinmux, parse_hpmpc
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -1197,8 +1193,8 @@ class TestHpmPinsAndProjectFlow(unittest.TestCase):
                 generate_pinmux(parse_hpmpc(root / "pins.hpmpc"), b, sdk.hpm_sdk_base, "HPM5361")
 
     def test_board_import_and_project_flow(self) -> None:
-        import core.hpm_board_lib as L
-        from core.hpm_project import create_project, plan_team_template
+        import core.hpm.board_lib as L
+        from core.hpm.project import create_project, plan_team_template
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -1291,8 +1287,8 @@ class TestSesToCmakeConversion(unittest.TestCase):
         return proj
 
     def test_plan_and_convert(self) -> None:
-        from core.hpm_project import find_ses_main_project
-        from core.hpm_ses_convert import convert_ses_project, plan_ses_project
+        from core.hpm.project import find_ses_main_project
+        from core.hpm.ses_convert import convert_ses_project, plan_ses_project
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -1414,7 +1410,7 @@ class TestPinTable(unittest.TestCase):
     """工具箱内置引脚表：可选引脚来自 SDK，冲突检查，改引脚后生成 pinmux.c。"""
 
     def test_options_conflicts_and_apply(self) -> None:
-        from core.hpm_pintable import apply_pin_table, check_selection, load_pin_table, selection_differs
+        from core.hpm.pintable import apply_pin_table, check_selection, load_pin_table, selection_differs
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -1454,9 +1450,9 @@ class TestPinTable(unittest.TestCase):
             self.assertEqual(res.removed, [])
 
     def test_new_project_writes_pins_only_into_project(self) -> None:
-        import core.hpm_board_lib as L
-        from core.hpm_pintable import load_pin_table
-        from core.hpm_project import create_project, find_project_board
+        import core.hpm.board_lib as L
+        from core.hpm.pintable import load_pin_table
+        from core.hpm.project import create_project, find_project_board
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -1539,7 +1535,7 @@ class TestTeamLibsAndBoardGuards(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_guard_external_includes(self) -> None:
-        from core.hpm_board_lib import guard_external_includes
+        from core.hpm.board_lib import guard_external_includes
 
         d = self.tmp / "b"
         d.mkdir()
@@ -1554,7 +1550,7 @@ class TestTeamLibsAndBoardGuards(unittest.TestCase):
         self.assertEqual(text.count("__has_include"), 1)
 
     def test_eval_copy_detection(self) -> None:
-        from core.hpm_board_lib import looks_like_eval_copy
+        from core.hpm.board_lib import looks_like_eval_copy
 
         for name, board_name, want in (("hpm6750evk", "hpm6750evk", True), ("hpm6750new", "hpm6750evkmini", False), ("wpie_hpm6750evk", "hpm6750evk", True)):
             d = self.tmp / name
@@ -1564,7 +1560,7 @@ class TestTeamLibsAndBoardGuards(unittest.TestCase):
 
     @unittest.skipUnless(_git_ok(), "需要 git")
     def test_plan_and_attach_as_submodule(self) -> None:
-        from core.hpm_teamlib import attach_team_libs, plan_team_libs
+        from core.hpm.teamlib import attach_team_libs, plan_team_libs
 
         # 远程库
         remote = self.tmp / "remote_lib"

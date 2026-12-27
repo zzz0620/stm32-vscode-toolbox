@@ -1,4 +1,4 @@
-"""第 3 页：工具链下载、User PATH 前置、独立 SVD 与 Keil Pack 离线包。"""
+"""导航页「工具链与离线包」：工具链下载、User PATH 前置、独立 SVD 与 Keil Pack 离线包。"""
 
 from __future__ import annotations
 

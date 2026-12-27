@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
-from core.hpm_board import soc_dir
+from core.hpm.board import soc_dir
 
 # 外设分组 → (函数名, 参数类型)；类型优先取原 pinmux.h 里的函数原型
 PERIPH_FUNCS: dict[str, tuple[str, str]] = {

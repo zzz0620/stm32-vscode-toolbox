@@ -13,11 +13,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Optional
 
-from core.hpm_board import HpmBoard, HpmSample, _board_in_dir, create_hpm_project, validate_project_name
+from core.hpm.board import HpmBoard, HpmSample, board_in_dir, create_hpm_project, validate_project_name
+from core.hpm.board_lib import guard_external_includes, import_board_dir
+from core.hpm.common import copy_tree, git_available, git_out
+from core.hpm.pintable import apply_pin_table, selection_differs
+from core.hpm.ses import find_ses_main_project, parse_emproject
+from core.hpm.ses_convert import convert_ses_project, plan_ses_project
+from core.hpm.teamlib import attach_team_libs, register_copied_libs
 
 TOOLBOX_MARK = "STM32 VS Code 工具箱"
-_SKIP_COPY = {".git", "build", "Output", ".cache", "__pycache__", ".vscode"}
-_BUILD_DIR_RE = re.compile(r".+_(flash|ram)\w*_(debug|release)$", re.I)
 
 
 @dataclass(frozen=True)
@@ -186,19 +190,12 @@ class TemplatePlan:
     warnings: list[str] = field(default_factory=list)
 
 
-def _git(args: list[str], cwd: Path) -> str:
-    from core.proc import run_process
-
-    r = run_process(["git", *args], timeout=15, cwd=str(cwd))
-    return r.stdout.strip() if r.returncode == 0 else ""
-
-
 def _expected_submodule_commits(repo_root: Path) -> dict[str, str]:
     """模板仓库记录的子模块版本：目录名 → commit。"""
     if not (repo_root / ".gitmodules").is_file():
         return {}
     out: dict[str, str] = {}
-    for line in _git(["ls-tree", "HEAD"], repo_root).splitlines():
+    for line in git_out(["ls-tree", "HEAD"], repo_root).splitlines():
         m = re.match(r"160000 commit ([0-9a-f]{40})\t(.+)$", line)
         if m:
             out[m.group(2).strip()] = m.group(1)
@@ -206,7 +203,7 @@ def _expected_submodule_commits(repo_root: Path) -> dict[str, str]:
 
 
 def _dir_commit(d: Path) -> str:
-    return _git(["rev-parse", "HEAD"], d) if (d / ".git").exists() else ""
+    return git_out(["rev-parse", "HEAD"], d) if (d / ".git").exists() else ""
 
 
 def plan_team_template(template_dir: Path | str, lib_dirs: Iterable[Path | str] = ()) -> TemplatePlan:
@@ -267,8 +264,6 @@ def find_project_board(path: Path | str) -> Optional[Path]:
     emp = find_ses_main_project(p)
     if emp is not None:
         try:
-            from core.hpm_support import parse_emproject
-
             info = parse_emproject(emp, config_name="Debug")
         except Exception:  # noqa: BLE001
             return None
@@ -284,54 +279,6 @@ def find_project_board(path: Path | str) -> Optional[Path]:
     return None
 
 
-def discover_lib_dirs(template_dir: Path | str, tops: Iterable[str], max_dirs: int = 800) -> list[Path]:
-    """在模板仓库附近（同级仓库及其子目录）找包含这些战队库的仓库，用来补齐没拉取的子模块。"""
-    tops = [x for x in tops if x]
-    if not tops:
-        return []
-    t = Path(template_dir).resolve()
-    repo = t.parent
-    roots = [repo.parent, repo.parent.parent]
-    seen: set[Path] = {repo}
-    out: list[Path] = []
-    scanned = 0
-
-    def has_lib(d: Path) -> bool:
-        for top in tops:
-            lib = d / top
-            try:
-                if lib.is_dir() and any(lib.iterdir()):
-                    return True
-            except OSError:
-                continue
-        return False
-
-    for root in roots:
-        try:
-            level1 = [c for c in sorted(root.iterdir()) if c.is_dir() and not c.name.startswith(".")]
-        except OSError:
-            continue
-        for c in level1:
-            try:
-                subs = [g for g in sorted(c.iterdir()) if g.is_dir() and not g.name.startswith(".")]
-            except OSError:
-                subs = []
-            for d in (c, *subs):
-                scanned += 1
-                if scanned > max_dirs:
-                    return out
-                rd = d.resolve()
-                if rd in seen:
-                    continue
-                seen.add(rd)
-                try:
-                    if has_lib(d):
-                        out.append(d)
-                except OSError:
-                    continue
-    return out
-
-
 def template_needed_libs(template_dir: Path | str) -> list[str]:
     """CMake 模板引用的 ../<目录> 顶层名字。"""
     t = Path(template_dir)
@@ -343,13 +290,6 @@ def template_needed_libs(template_dir: Path | str) -> list[str]:
         if len(parts) >= 2 and parts[0] == ".." and parts[1] != ".." and parts[1] not in tops:
             tops.append(parts[1])
     return tops
-
-
-def _copy_tree(src: Path, dst: Path) -> None:
-    def ignore(d: str, names: list[str]) -> set[str]:
-        return {n for n in names if n in _SKIP_COPY or _BUILD_DIR_RE.match(n)}
-
-    shutil.copytree(src, dst, ignore=ignore, dirs_exist_ok=True)
 
 
 # ----------------------------------------------------------------------
@@ -366,20 +306,6 @@ class NewProjectResult:
     secondary_core_dir: Optional[Path] = None  # 双核工程的 core1 子工程
 
 
-def find_ses_main_project(path: Path | str) -> Optional[Path]:
-    """目录（或 .emProject 文件）里的 SES 主核工程；目录里有 CMakeLists.txt 时返回 None（按 CMake 模板处理）。"""
-    p = Path(path)
-    if p.is_file() and p.suffix.lower() == ".emproject":
-        return p
-    if not p.is_dir() or (p / "CMakeLists.txt").is_file():
-        return None
-    from core.hpm_ses_convert import ses_config_attrs
-
-    emps = sorted(p.glob("*.emProject"))
-    mains = [e for e in emps if "ram_core1" not in (ses_config_attrs(e, "Debug").get("link_linker_script_file") or "")]
-    return (mains or emps or [None])[0]
-
-
 def create_project(
     sdk_base: Path | str,
     board: HpmBoard,
@@ -391,9 +317,9 @@ def create_project(
     lib_dirs: Iterable[Path | str] = (),
     middleware: Iterable[str] = (),
     ses_config: str = "Debug",
-    pin_table=None,  # core.hpm_pintable.PinTable：引脚表（为 None 或未修改时沿用板卡方案的引脚）
+    pin_table=None,  # core.hpm.pintable.PinTable：引脚表（为 None 或未修改时沿用板卡方案的引脚）
     pin_selection: Optional[dict] = None,
-    team_libs=None,  # core.hpm_teamlib.TeamLibPlan：新建工程时附带的战队库（按参考工程编译的文件）
+    team_libs=None,  # core.hpm.teamlib.TeamLibPlan：新建工程时附带的战队库（按参考工程编译的文件）
 ) -> NewProjectResult:
     sdk = Path(sdk_base)
     name = validate_project_name(name)
@@ -410,8 +336,6 @@ def create_project(
     result_bt, result_probe = "", ""
     c1 = None
     if ses_emp is not None:
-        from core.hpm_ses_convert import convert_ses_project, plan_ses_project
-
         plan_s = plan_ses_project(ses_emp, sdk, ses_config)
         tmp = repo.with_name(repo.name + ".creating")
         if tmp.exists():
@@ -459,9 +383,9 @@ def create_project(
         if tmp.exists():
             shutil.rmtree(tmp)
         try:
-            _copy_tree(plan.template_dir, tmp / plan.template_dir.name)
+            copy_tree(plan.template_dir, tmp / plan.template_dir.name)
             for top, src in plan.sibling_sources.items():
-                _copy_tree(src, tmp / top)
+                copy_tree(src, tmp / top)
                 notes.append(f"已复制 ../{top}（来自 {src}）")
             notes += [f"[注意] {w}" for w in plan.warnings]
             if repo.exists():
@@ -481,12 +405,8 @@ def create_project(
         (proj / "src" / "main.c").write_text(_main_c(set(mw)), encoding="utf-8", newline="\n")
 
     # 引脚表有修改：改的是工程里的板卡副本，不动板卡方案库和 SDK
-    from core.hpm_pintable import apply_pin_table, selection_differs
-
     pins_changed = pin_table is not None and pin_selection is not None and selection_differs(pin_table, pin_selection)
     if pins_changed and not board.custom:
-        from core.hpm_board_lib import import_board_dir
-
         conv = import_board_dir(board.board_dir, sdk, name=f"{board.name}_custom", dest_root=proj / "boards")
         board = conv.board
         notes.append(f"引脚与评估板不同：已把评估板 {Path(conv.board.board_dir).name} 复制为工程自己的板卡")
@@ -494,17 +414,15 @@ def create_project(
     if board.custom:
         dst = proj / "boards" / board.name
         if not dst.exists():
-            _copy_tree(Path(board.board_dir), dst)
+            copy_tree(Path(board.board_dir), dst)
             (dst / ".toolbox_board.json").unlink(missing_ok=True)
             # 有这个头文件时照常包含（带了战队库 / 复刻工程），没有时跳过；参考工程自己 task/ 里的头文件新工程也没有
-            from core.hpm_board_lib import guard_external_includes
-
             notes += guard_external_includes(dst)
         notes.append(f"板卡 {board.name} 已复制到工程 boards/{board.name}/，可随工程提交 Git")
         if pins_changed:
             pr = apply_pin_table(pin_table, pin_selection, sdk, board_dir=dst)
             notes.append("已按引脚表生成工程板卡的 pinmux.c：" + ("；".join(pr.added + [f"删除 {x}" for x in pr.removed]) or "无变化"))
-        project_board = _board_in_dir(dst, custom=True) or board
+        project_board = board_in_dir(dst, custom=True) or board
     else:
         project_board = board
 
@@ -515,8 +433,6 @@ def create_project(
         if MIDDLEWARES[key].note:
             notes.append(f"{MIDDLEWARES[key].title}：{MIDDLEWARES[key].note}")
     if team_libs is not None and source != "template":
-        from core.hpm_teamlib import attach_team_libs
-
         lines, tl_notes = attach_team_libs(team_libs, repo, proj, soc=project_board.soc)
         notes += tl_notes
         _append_cmake_block(proj / "CMakeLists.txt", "战队库（与参考工程编译的文件一致）", lines)
@@ -525,8 +441,6 @@ def create_project(
 
 def _register_submodules(repo: Path, copied: dict[str, Path]) -> list[str]:
     """复刻时复制过来的兄弟目录里，原来是 git 子模块的，在新仓库里也登记为子模块（可以重新拉取）。"""
-    from core.hpm_teamlib import git_available, register_copied_libs
-
     if not copied or not git_available():
         return []
     try:
@@ -549,9 +463,7 @@ def _append_cmake_block(cmake_path: Path, title: str, lines: list[str]) -> None:
 
 
 __all__ = [
-    "discover_lib_dirs",
     "find_project_board",
-    "find_ses_main_project",
     "template_needed_libs",
     "MIDDLEWARES",
     "Middleware",

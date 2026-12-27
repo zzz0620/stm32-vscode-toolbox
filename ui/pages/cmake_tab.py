@@ -1,4 +1,4 @@
-"""子页 5.1：CubeMX CMake 工程配置、试编验收与共享库上下文切换。"""
+"""「STM32 工程」子页：CubeMX CMake 工程配置、试编验收与共享库上下文切换。"""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
 
 from core.chip_db import guess_openocd_target
 from core.cmake_ops import detect_project_name_and_chip, inject_cmake_lists, scan_user_sources
-from core.project_verify import ProjectVerifyResult, verify_project_build_and_clangd
+from core.project_verify import ProjectVerifyResult, format_verify_message, verify_project_build_and_clangd
 from core.stm32_workspace import (
     configure_shared_lib_clangd,
     detect_freertos_and_rtt,
@@ -29,13 +29,6 @@ from core.stm32_workspace import (
     read_shared_lib_clangd_target,
 )
 from ui.common import AppContext, BasePage, button_row, group, hint_label, make_table, option_checkbox, set_status_item
-
-
-def verify_message(res: ProjectVerifyResult, build_title: str) -> str:
-    files = ", ".join(res.clangd_checked_files) or "无"
-    tag = "全部通过" if res.ok else "存在未通过项"
-    clangd_txt = "0 errors（零红线）" if res.clangd_ok else f"{res.clangd_error_count} 个错误"
-    return f"验收结果：{tag}\n\n1. {build_title}：{res.build_summary}\n2. clangd 抽检（{files}）：{clangd_txt}\n\nclangd 详情：\n{res.clangd_output}"
 
 
 class CMakeTab(BasePage):
@@ -149,6 +142,11 @@ class CMakeTab(BasePage):
         chosen = QFileDialog.getExistingDirectory(self, title, self.dialog_dir(edit.text().strip() or self.ed_dir.text().strip()))
         if chosen:
             edit.setText(chosen)
+
+    def set_project(self, path: str) -> None:
+        """一键识别跳转过来时调用。"""
+        self.ed_dir.setText(path)
+        self._on_dir_changed()
 
     def _browse_project(self) -> None:
         chosen = QFileDialog.getExistingDirectory(self, "选择 CubeMX CMake 工程目录", self.dialog_dir(self.ed_dir.text().strip()))
@@ -286,7 +284,7 @@ class CMakeTab(BasePage):
             for ln in lines:
                 self.log(ln)
             if opts["portable"] and opts["vscode"]:
-                lines.append("\n[提示] 团队零硬编码模式：每位成员需在第 4 页把 cortex-debug.openocdPath / embedded.* 写入自己的全局 settings.json。")
+                lines.append("\n[提示] 团队零硬编码模式：每位成员需在「VS Code 设置」页把 cortex-debug.openocdPath / embedded.* 写入自己的全局 settings.json。")
             self.files_changed()
             self.refresh_health()
             self.info("配置完成", "\n".join(lines))
@@ -308,7 +306,7 @@ class CMakeTab(BasePage):
             self.log(f"一键验收：{res.build_summary} | clangd={res.clangd_error_count} errors")
             if res.build_output and not res.build_ok:
                 self.log(res.build_output[-3000:])
-            self.info("试编与 clangd 验收结果", verify_message(res, "编译"))
+            self.info("试编与 clangd 验收结果", format_verify_message(res, "编译"))
 
         self.run_task(
             "build",
@@ -341,4 +339,4 @@ class CMakeTab(BasePage):
         self.info("切换完成", f"已更新：{res['clangd_path']}\n指向：{res['compilation_database']}\n在 VS Code 执行「clangd: Restart language server」后生效。")
 
 
-__all__ = ["CMakeTab", "verify_message"]
+__all__ = ["CMakeTab"]

@@ -19,8 +19,8 @@ from pathlib import Path
 from typing import Optional
 
 from core.backup import BackupManager
-from core.hpm_board import HpmBoard, soc_dir
-from core.hpm_pinmux import PERIPH_FUNCS, HpmpcFile, PinmuxResult, PinSel, generate_pinmux, load_soc_macros, parse_existing_pinmux
+from core.hpm.board import HpmBoard, soc_dir
+from core.hpm.pinmux import PERIPH_FUNCS, HpmpcFile, PinmuxResult, PinSel, generate_pinmux, load_soc_macros, parse_existing_pinmux
 from core.textio import write_text_atomic
 
 _GROUPS = tuple(PERIPH_FUNCS)  # CAN / MCAN / UART / SPI / I2C / PWM / USB / GPTMR
@@ -228,7 +228,7 @@ def selection_differs(table: PinTable, selection: dict[tuple[str, str], str]) ->
 
 def save_as_new_board(board: HpmBoard, new_name: str, table: PinTable, selection: dict[tuple[str, str], str], sdk_base: Path | str, library: Path) -> Path:
     """把当前板卡方案复制一份并套用引脚表，作为新的板卡方案（同一块板子的另一套引脚）。"""
-    from core.hpm_board_lib import validate_board_name
+    from core.hpm.board_lib import validate_board_name
 
     name = validate_board_name(new_name)
     dest = library / name

@@ -70,6 +70,12 @@ def _kill_tree(proc: subprocess.Popen) -> None:
             pass
 
 
+def kill_process_tree(proc: subprocess.Popen) -> None:
+    """结束子进程及其全部子进程（Windows 用 taskkill /T）。"""
+    if proc.poll() is None:
+        _kill_tree(proc)
+
+
 def run_process(
     cmd: Sequence[str],
     timeout: Optional[float] = None,

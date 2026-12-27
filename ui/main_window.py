@@ -1,4 +1,4 @@
-"""STM32 VS Code + CMake 工具箱主窗口：左侧 6 栏导航 + 右侧页面 + 底部可折叠实时日志。
+"""STM32 / 先楫 HPM VS Code 工具箱主窗口：顶部「一键识别工程」+ 左侧导航（按要做的事分组）+ 右侧页面 + 底部可折叠实时日志。
 
 页面实现位于 ui/pages/，共享状态在 ui/app_state.AppState，后台任务由 ui/task_runner.TaskRunner 统一调度。
 """
@@ -12,6 +12,7 @@ from pathlib import Path
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (
+    QFileDialog,
     QHBoxLayout,
     QLabel,
     QListWidget,
@@ -31,15 +32,20 @@ from core.backup import BackupManager
 from core.paths import backups_dir
 from ui.app_state import AppState
 from ui.common import APP_STYLESHEET, AppContext, indicator_stylesheet
+from core.project_detect import ROUTE_FLASH, ROUTE_HPM_CMAKE, ROUTE_HPM_SES, ROUTE_STM32_CMAKE, ROUTE_STM32_KEIL, detect_project
+from ui.common import DropLineEdit
 from ui.pages.backup_page import BackupPage
+from ui.pages.debug_page import DebugPage
 from ui.pages.downloader_page import DownloaderPage
 from ui.pages.env_page import EnvPage
 from ui.pages.extensions_page import ExtensionsPage
-from ui.pages.project_page import ProjectPage
+from ui.pages.hpm_page import HpmPage
+from ui.pages.stm32_page import Stm32Page
 from ui.pages.vscode_config_page import VSCodeConfigPage
 from ui.task_runner import TaskRunner
 
-NAV_TITLES = ["环境与硬件体检", "VS Code 插件管理", "工具链与离线包", "体感配置与预设", "工程与 Keil 迁移", "备份回滚与日志"]
+# 导航按「要做的事」分组：先装好环境（1~4），再处理工程（5~6），最后烧录调试与备份
+NAV_TITLES = ["环境体检", "工具链与离线包", "VS Code 插件", "VS Code 设置", "STM32 工程", "先楫 HPM 工程", "烧录与调试", "备份回滚"]
 
 
 def program_dir() -> Path:
@@ -93,15 +99,23 @@ class MainWindow(QMainWindow):
         tl.addWidget(self.nav)
 
         self.page_env = EnvPage(self.ctx)
-        self.page_ext = ExtensionsPage(self.ctx)
         self.page_dl = DownloaderPage(self.ctx)
+        self.page_ext = ExtensionsPage(self.ctx)
         self.page_cfg = VSCodeConfigPage(self.ctx)
-        self.page_proj = ProjectPage(self.ctx)
+        self.page_stm32 = Stm32Page(self.ctx)
+        self.page_hpm = HpmPage(self.ctx)
+        self.page_debug = DebugPage(self.ctx)
         self.page_backup = BackupPage(self.ctx)
         self.pages = QStackedWidget()
-        for p in (self.page_env, self.page_ext, self.page_dl, self.page_cfg, self.page_proj, self.page_backup):
+        for p in (self.page_env, self.page_dl, self.page_ext, self.page_cfg, self.page_stm32, self.page_hpm, self.page_debug, self.page_backup):
             self.pages.addWidget(p)
-        tl.addWidget(self.pages, stretch=1)
+        right = QWidget()
+        rl = QVBoxLayout(right)
+        rl.setContentsMargins(0, 0, 0, 0)
+        rl.setSpacing(0)
+        rl.addWidget(self._build_detect_bar())
+        rl.addWidget(self.pages, stretch=1)
+        tl.addWidget(right, stretch=1)
         self.nav.currentRowChanged.connect(self._on_nav)
         splitter.addWidget(top)
 
@@ -139,6 +153,62 @@ class MainWindow(QMainWindow):
         self._splitter = splitter
         self._log_collapsed = False
         self.nav.setCurrentRow(0)
+
+    def _build_detect_bar(self) -> QWidget:
+        bar = QWidget()
+        bar.setObjectName("DetectBar")
+        bar.setStyleSheet("QWidget#DetectBar { background-color: #F6F8FA; border-bottom: 1px solid #D0D7DE; }")
+        lay = QHBoxLayout(bar)
+        lay.setContentsMargins(12, 6, 12, 6)
+        lay.addWidget(QLabel("一键识别工程："))
+        self.ed_detect = DropLineEdit()
+        self.ed_detect.setPlaceholderText("把工程文件夹、.emProject、.uvprojx 或 .elf 拖到这里，自动跳到对应页面并填好路径")
+        self.ed_detect.returnPressed.connect(self._detect)
+        # 拖放时输入框没有焦点：文本一变就识别；手动输入时等回车
+        self.ed_detect.textChanged.connect(lambda _t: None if self.ed_detect.hasFocus() else self._detect())
+        btn = QPushButton("选择文件夹...")
+        btn.clicked.connect(self._browse_detect)
+        self.lbl_detect = QLabel("")
+        self.lbl_detect.setStyleSheet("color: #57606A;")
+        lay.addWidget(self.ed_detect, stretch=1)
+        lay.addWidget(btn)
+        lay.addWidget(self.lbl_detect, stretch=1)
+        return bar
+
+    def _browse_detect(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(self, "选择工程文件夹", self.ed_detect.text().strip() or str(Path.home()))
+        if chosen:
+            self.ed_detect.setText(chosen)
+            self._detect()
+
+    def _detect(self) -> None:
+        path = self.ed_detect.text().strip().strip('"')
+        if not path or path == getattr(self, "_last_detect", None):
+            return
+        self._last_detect = path
+        res = detect_project(path)
+        if res is None:
+            self.lbl_detect.setStyleSheet("color: #CF222E;")
+            self.lbl_detect.setText("认不出这个工程（没有 CMakeLists.txt / .emProject / .uvprojx / 固件）")
+            return
+        self.lbl_detect.setStyleSheet("color: #1A7F37;")
+        self.lbl_detect.setText(f"{res.title}" + (f"（{res.details[0]}）" if res.details else ""))
+        self.append_log(f"一键识别：{path} → {res.title}；" + "；".join(res.details))
+        self.open_route(res.route, res.path)
+
+    def open_route(self, route: str, path: str) -> None:
+        """跳到能处理该工程的页面 / 子页，并把路径填进去。"""
+        targets = {
+            ROUTE_STM32_CMAKE: (self.page_stm32, Stm32Page.TAB_CMAKE, self.page_stm32.cmake.set_project),
+            ROUTE_STM32_KEIL: (self.page_stm32, Stm32Page.TAB_KEIL, self.page_stm32.keil.set_project),
+            ROUTE_HPM_CMAKE: (self.page_hpm, HpmPage.TAB_EXISTING, self.page_hpm.existing.set_project),
+            ROUTE_HPM_SES: (self.page_hpm, HpmPage.TAB_SES, self.page_hpm.ses.set_project),
+            ROUTE_FLASH: (self.page_debug, DebugPage.TAB_FLASH, self.page_debug.flash.set_firmware),
+        }
+        page, tab, setter = targets[route]
+        self.nav.setCurrentRow(self.pages.indexOf(page))
+        page.tabs.setCurrentIndex(tab)
+        setter(path)
 
     def _fit_to_screen(self) -> None:
         """按可用屏幕区域设置初始尺寸（1366×768 @125% 等小屏也能完整放下）。"""
@@ -178,6 +248,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     def closeEvent(self, event) -> None:  # type: ignore[override]
         if not self.runner.has_running():
+            self.page_debug.shutdown()  # 关掉串口 / TCP / RTT 用的 OpenOCD 子进程
             event.accept()
             return
         if not self._closing:
