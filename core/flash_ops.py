@@ -141,7 +141,8 @@ _DIAG_RULES: list[tuple[tuple[str, ...], str, str]] = [
      "芯片停不下来：程序可能跑飞或进了低功耗。用「复位连接探测」，或接上 nRST 线后重试；仍不行就全片擦除。"),
     (("error connecting dp", "init mode failed", "dp initialization failed"), "stm32",
      "连上了下载器但连不上芯片：检查 SWDIO/SWCLK/GND 与目标板 3.3V 供电，或按住 RESET 用「复位连接探测」。"),
-    (("srst",), "hpm",
+    # 只匹配真正的复位报错：OpenOCD 启动时总会打印一行 "srst_only separate srst_gates_jtag ..."，不能用 "srst" 这种宽泛关键字
+    (("srst assert failed", "failed to assert srst", "timed out while waiting for target to reset", "reset timed out", "failed to deassert srst"), "hpm",
      "复位相关报错：HPM 的下载器脚本是 reset_config srst_only，需要下载器的 nRST 接到芯片 RST；没接这根线时复位后可能连不回来。"),
     ((_CFG_MISSING,), "all",
      "找不到 .cfg 脚本：检查 -s 脚本目录（HPM 是 hpm_sdk/boards/openocd）与脚本名是否正确，或换完整版 OpenOCD。"),

@@ -99,6 +99,17 @@ class TestFlashOps(unittest.TestCase):
         self.assertEqual(diagnose_openocd_output("Error connecting DP: cannot read IDR", hpm=True), "")
         self.assertIn("SWDIO", diagnose_openocd_output("Error connecting DP: cannot read IDR", hpm=False))
         self.assertEqual(diagnose_openocd_output("Info : all good"), "")
+        # 回归：真实 OpenOCD（hpm_sdk 1.13，未插下载器）的输出，启动时的 srst_only 配置回显不能触发「复位线」建议
+        real = (
+            "Open On-Chip Debugger 0.12.0+dev-00003-g02cebd827 (2026-05-25-03:00)\n"
+            "srst_only separate srst_gates_jtag srst_open_drain connect_deassert_srst\nreset_soc\n"
+            "Error: unable to find a matching CMSIS-DAP device\n\n"
+            "Error: [hpm6750.cpu0] Unsupported DTM version: -1\nError: [hpm6750.cpu0] Could not identify target type.\n"
+        )
+        hint = diagnose_openocd_output(real, hpm=True)
+        self.assertIn("没打开下载器", hint)
+        self.assertNotIn("复位相关", hint)
+        self.assertIn("nRST", diagnose_openocd_output("Error: timed out while waiting for target to reset", hpm=True))
 
     def test_connection_bad_path_and_script_listing(self) -> None:
         self.assertEqual(test_connection(r"Z:\nope\openocd.exe").status, "ERROR")
